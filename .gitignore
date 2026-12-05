@@ -1,0 +1,22 @@
+# Only reviewed source and project documentation are published.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/RecorderApp.cs
+!/AudioEditor.cs
+!/build.ps1
+!/AppIcon.ico
+!/AppIcon.png
+!/tools/
+!/tools/IconGen.cs
+
+# Local credentials, audio, release archives, and generated binaries stay private.
+*.exe
+*.zip
+*.wav
+*.tmp_*
+*.json
+*.png
+!/AppIcon.png
+release/
