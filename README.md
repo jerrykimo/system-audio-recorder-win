@@ -57,6 +57,10 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 .\系统录音.exe --self-test-edit "$env:TEMP\sysrec-edit-check"
 ```
 
+## 更新日志
+
+版本迭代记录见 [CHANGELOG.md](CHANGELOG.md) 与 [Releases](https://github.com/jerrykimo/system-audio-recorder-win/releases)。
+
 ## 开源与署名
 
 Copyright © 2026 **Wayne Wang（GitHub：@jerrykimo）**。
