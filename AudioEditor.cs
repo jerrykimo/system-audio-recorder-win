@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Wayne Wang (GitHub: @jerrykimo)
-// 简易 WAV 音频编辑器：支持可视化波形剪切、音量调节（百分比/dB/自动平衡）与选区试听。
+// 简易 WAV 音频编辑器：
+// - 横向（时间轴）与纵向（幅度）波形缩放 + 时间刻度尺 + 平移滚动条
+// - 播放/暂停游标留在原地（支持空格键）
+// - 以游标删左边、删右边、框选剪掉中间（含微淡化防爆音）、从游标一分为二切分、多步撤销
+// - 0%~300% 音量调节 / 一键自动平衡 + 另存为 / 覆盖原文件
 // 零第三方依赖，直接调用 Windows 系统自带 winmm.dll 与 GDI+。
 
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -15,7 +20,7 @@ using System.Windows.Forms;
 
 namespace SystemAudioRecorder
 {
-    #region WAV 读取、裁剪、音量调节与导出
+    #region WAV 读取、内存编辑（删左/删右/剪中间/拆分/撤销）与导出
 
     internal sealed class EditableWavAudio
     {
@@ -23,12 +28,15 @@ namespace SystemAudioRecorder
         public int SampleRate;
         public short Channels;
         public short[] Samples; // Interleaved 16-bit PCM
+
+        private readonly Stack<short[]> _undoStack = new Stack<short[]>();
+        private const int MaxUndoSteps = 20;
+
         public int TotalFrames { get { return (Channels > 0 && Samples != null) ? (Samples.Length / Channels) : 0; } }
         public double DurationSeconds { get { return SampleRate > 0 ? ((double)TotalFrames / SampleRate) : 0.0; } }
-
-        // 预计算的波形显示包络（0..1），避免重绘时遍历全部采样
-        public float[] Envelope;
-        public float GlobalPeak;
+        public bool CanUndo { get { return _undoStack.Count > 0; } }
+        public int UndoCount { get { return _undoStack.Count; } }
+        public float GlobalPeak { get; private set; }
 
         public static EditableWavAudio Load(string path)
         {
@@ -51,7 +59,7 @@ namespace SystemAudioRecorder
             using (BinaryReader br = new BinaryReader(fs))
             {
                 string riff = Encoding.ASCII.GetString(br.ReadBytes(4));
-                br.ReadUInt32(); // file size
+                br.ReadUInt32();
                 string wave = Encoding.ASCII.GetString(br.ReadBytes(4));
                 if (riff != "RIFF" || wave != "WAVE")
                 {
@@ -78,13 +86,12 @@ namespace SystemAudioRecorder
                         audioFormat = br.ReadUInt16();
                         channels = br.ReadUInt16();
                         sampleRate = br.ReadInt32();
-                        br.ReadInt32(); // byteRate
-                        br.ReadUInt16(); // blockAlign
+                        br.ReadInt32();
+                        br.ReadUInt16();
                         bitsPerSample = br.ReadUInt16();
 
                         if (audioFormat == 0xFFFE && safeSize >= 40)
                         {
-                            // WAVE_FORMAT_EXTENSIBLE: SubFormat Data1 在 fmt 内容偏移 24 字节处
                             fs.Seek(chunkStart + 24, SeekOrigin.Begin);
                             int subFmt = br.ReadInt32();
                             audioFormat = (ushort)subFmt;
@@ -120,7 +127,7 @@ namespace SystemAudioRecorder
                     Channels = (short)channels,
                     Samples = pcm
                 };
-                audio.BuildEnvelope(960);
+                audio.RecomputeGlobalPeak();
                 return audio;
             }
         }
@@ -173,30 +180,60 @@ namespace SystemAudioRecorder
             throw new NotSupportedException("暂不支持该 WAV 编码格式（仅支持 16/24/32-bit PCM 或 32-bit 浮点 WAV）");
         }
 
-        private void BuildEnvelope(int buckets)
+        private void PushUndoSnapshot()
         {
-            int frames = TotalFrames;
-            if (frames <= 0)
+            if (Samples == null) return;
+            if (_undoStack.Count >= MaxUndoSteps)
             {
-                Envelope = new float[1];
-                GlobalPeak = 0f;
-                return;
+                // 超过步数上限时丢弃最早一条
+                short[][] items = _undoStack.ToArray(); // top -> bottom
+                _undoStack.Clear();
+                for (int i = Math.Min(items.Length - 1, MaxUndoSteps - 2); i >= 0; i--)
+                {
+                    _undoStack.Push(items[i]);
+                }
             }
+            short[] copy = new short[Samples.Length];
+            Buffer.BlockCopy(Samples, 0, copy, 0, Samples.Length * 2);
+            _undoStack.Push(copy);
+        }
 
-            int n = Math.Min(buckets, Math.Max(1, frames));
-            float[] env = new float[n];
-            float gPeak = 0f;
+        public bool Undo()
+        {
+            if (_undoStack.Count == 0) return false;
+            Samples = _undoStack.Pop();
+            RecomputeGlobalPeak();
+            return true;
+        }
+
+        public void RecomputeGlobalPeak()
+        {
+            GlobalPeak = ComputeRangePeak(0, TotalFrames);
+        }
+
+        /// <summary>
+        /// 按当前可见帧范围动态采样包络，横向放大到 64x 时波形依旧清晰锐利。
+        /// </summary>
+        public float[] ComputeVisibleEnvelope(int viewStartFrame, int viewEndFrame, int barCount)
+        {
+            if (barCount <= 0) return new float[0];
+            float[] env = new float[barCount];
+            int total = TotalFrames;
+            if (total <= 0 || Samples == null) return env;
+
+            int s = Math.Max(0, Math.Min(total - 1, viewStartFrame));
+            int e = Math.Max(s + 1, Math.Min(total, viewEndFrame));
+            int spanFrames = e - s;
             int ch = Channels;
 
-            for (int b = 0; b < n; b++)
+            for (int b = 0; b < barCount; b++)
             {
-                int f0 = (int)((long)b * frames / n);
-                int f1 = (int)((long)(b + 1) * frames / n);
-                if (f1 <= f0) f1 = Math.Min(frames, f0 + 1);
+                int f0 = s + (int)((long)b * spanFrames / barCount);
+                int f1 = s + (int)((long)(b + 1) * spanFrames / barCount);
+                if (f1 <= f0) f1 = Math.Min(total, f0 + 1);
 
-                // 超长文件抽样步长，兼顾秒开与包络精度
-                int span = f1 - f0;
-                int step = Math.Max(1, span / 256);
+                int seg = f1 - f0;
+                int step = Math.Max(1, seg / 96);
 
                 int maxAbs = 0;
                 for (int f = f0; f < f1; f += step)
@@ -209,14 +246,9 @@ namespace SystemAudioRecorder
                         if (a > maxAbs) maxAbs = a;
                     }
                 }
-
-                float norm = maxAbs / 32768f;
-                env[b] = norm;
-                if (norm > gPeak) gPeak = norm;
+                env[b] = maxAbs / 32768f;
             }
-
-            Envelope = env;
-            GlobalPeak = gPeak;
+            return env;
         }
 
         public float ComputeRangePeak(int startFrame, int endFrame)
@@ -236,6 +268,149 @@ namespace SystemAudioRecorder
                 }
             }
             return maxAbs / 32768f;
+        }
+
+        /// <summary>
+        /// 删除游标左侧 [0, cutFrame)
+        /// </summary>
+        public bool DeleteLeft(int cutFrame)
+        {
+            int total = TotalFrames;
+            if (cutFrame <= 0 || cutFrame >= total) return false;
+
+            PushUndoSnapshot();
+            int ch = Channels;
+            int keepFrames = total - cutFrame;
+            short[] next = new short[keepFrames * ch];
+            Buffer.BlockCopy(Samples, cutFrame * ch * 2, next, 0, keepFrames * ch * 2);
+            ApplyEdgeMicroFadeIn(next, ch, Math.Min(keepFrames, SampleRate / 300)); // ~3ms 防爆音
+            Samples = next;
+            RecomputeGlobalPeak();
+            return true;
+        }
+
+        /// <summary>
+        /// 删除游标右侧 [cutFrame, TotalFrames)
+        /// </summary>
+        public bool DeleteRight(int cutFrame)
+        {
+            int total = TotalFrames;
+            if (cutFrame <= 0 || cutFrame >= total) return false;
+
+            PushUndoSnapshot();
+            int ch = Channels;
+            short[] next = new short[cutFrame * ch];
+            Buffer.BlockCopy(Samples, 0, next, 0, cutFrame * ch * 2);
+            ApplyEdgeMicroFadeOut(next, ch, Math.Min(cutFrame, SampleRate / 300));
+            Samples = next;
+            RecomputeGlobalPeak();
+            return true;
+        }
+
+        /// <summary>
+        /// 从中间剪掉选区 [startFrame, endFrame)，前后两段平滑拼接
+        /// </summary>
+        public bool DeleteMiddleRange(int startFrame, int endFrame)
+        {
+            int total = TotalFrames;
+            int s = Math.Max(0, Math.Min(total, startFrame));
+            int e = Math.Max(s, Math.Min(total, endFrame));
+            int cutFrames = e - s;
+            if (cutFrames <= 0 || cutFrames >= total) return false;
+
+            PushUndoSnapshot();
+            int ch = Channels;
+            int leftFrames = s;
+            int rightFrames = total - e;
+            int newFrames = leftFrames + rightFrames;
+            short[] next = new short[newFrames * ch];
+
+            if (leftFrames > 0)
+            {
+                Buffer.BlockCopy(Samples, 0, next, 0, leftFrames * ch * 2);
+            }
+            if (rightFrames > 0)
+            {
+                Buffer.BlockCopy(Samples, e * ch * 2, next, leftFrames * ch * 2, rightFrames * ch * 2);
+            }
+
+            // 拼接缝隙前后 3ms 微平滑，彻底避免剪切点出现“咔哒”声
+            int fadeFrames = Math.Max(1, SampleRate / 333);
+            if (leftFrames > 0 && rightFrames > 0)
+            {
+                int lf = Math.Min(leftFrames, fadeFrames);
+                for (int i = 0; i < lf; i++)
+                {
+                    float w = 1.0f - (float)(i + 1) / (lf + 1);
+                    int fIdx = leftFrames - lf + i;
+                    for (int c = 0; c < ch; c++)
+                    {
+                        next[fIdx * ch + c] = (short)Math.Round(next[fIdx * ch + c] * w);
+                    }
+                }
+                int rf = Math.Min(rightFrames, fadeFrames);
+                for (int i = 0; i < rf; i++)
+                {
+                    float w = (float)(i + 1) / (rf + 1);
+                    int fIdx = leftFrames + i;
+                    for (int c = 0; c < ch; c++)
+                    {
+                        next[fIdx * ch + c] = (short)Math.Round(next[fIdx * ch + c] * w);
+                    }
+                }
+            }
+
+            Samples = next;
+            RecomputeGlobalPeak();
+            return true;
+        }
+
+        /// <summary>
+        /// 只保留选区 [startFrame, endFrame)
+        /// </summary>
+        public bool KeepOnlyRange(int startFrame, int endFrame)
+        {
+            int total = TotalFrames;
+            int s = Math.Max(0, Math.Min(total, startFrame));
+            int e = Math.Max(s, Math.Min(total, endFrame));
+            int keepFrames = e - s;
+            if (keepFrames <= 0 || (s == 0 && e == total)) return false;
+
+            PushUndoSnapshot();
+            int ch = Channels;
+            short[] next = new short[keepFrames * ch];
+            Buffer.BlockCopy(Samples, s * ch * 2, next, 0, keepFrames * ch * 2);
+            ApplyEdgeMicroFadeIn(next, ch, Math.Min(keepFrames, SampleRate / 300));
+            ApplyEdgeMicroFadeOut(next, ch, Math.Min(keepFrames, SampleRate / 300));
+            Samples = next;
+            RecomputeGlobalPeak();
+            return true;
+        }
+
+        private static void ApplyEdgeMicroFadeIn(short[] buf, int ch, int fadeFrames)
+        {
+            for (int f = 0; f < fadeFrames; f++)
+            {
+                float w = (float)f / Math.Max(1, fadeFrames);
+                for (int c = 0; c < ch; c++)
+                {
+                    buf[f * ch + c] = (short)Math.Round(buf[f * ch + c] * w);
+                }
+            }
+        }
+
+        private static void ApplyEdgeMicroFadeOut(short[] buf, int ch, int fadeFrames)
+        {
+            int totalFrames = buf.Length / ch;
+            for (int i = 0; i < fadeFrames; i++)
+            {
+                int f = totalFrames - fadeFrames + i;
+                float w = (float)(fadeFrames - 1 - i) / Math.Max(1, fadeFrames);
+                for (int c = 0; c < ch; c++)
+                {
+                    buf[f * ch + c] = (short)Math.Round(buf[f * ch + c] * w);
+                }
+            }
         }
 
         public byte[] RenderSliceToPcmBytes(int startFrame, int endFrame, float gain)
@@ -272,7 +447,6 @@ namespace SystemAudioRecorder
                 throw new InvalidOperationException("保留的音频区间不能为空");
             }
 
-            // 先写临时文件，再安全替换，避免覆盖原文件时中途出错损坏文件
             string dir = Path.GetDirectoryName(Path.GetFullPath(destPath));
             if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
             {
@@ -507,51 +681,67 @@ namespace SystemAudioRecorder
 
     #endregion
 
-    #region 可视化波形剪切控件
+    #region 专业级极简波形画布（横纵缩放 + 刻度尺 + 滚动条 + 常驻游标 + 拖选区）
 
-    internal sealed class WaveformTrimControl : Control
+    internal sealed class WaveformEditorControl : Control
     {
         private EditableWavAudio _audio;
-        private double _startRatio = 0.0;
-        private double _endRatio = 1.0;
+
+        // 视口与缩放
+        private double _zoomX = 1.0;       // 1x ~ 64x 横向时间轴缩放
+        private double _zoomY = 1.0;       // 1x ~ 16x 纵向波形幅度显示放大
+        private double _viewStart = 0.0;   // 可见区域左边界 [0, 1 - ViewSpan]
+
+        // 游标与选区（全音频归一化比例 0..1）
+        private double _cursorRatio = 0.0;
+        private bool _hasSelection = false;
+        private double _selStart = 0.0;
+        private double _selEnd = 0.0;
+
+        // 真实音量增益（影响显示高度及过载标红判断）
         private float _gain = 1.0f;
-        private double _playheadRatio = -1.0;
 
-        // 0=none, 1=dragging start, 2=dragging end
+        // 交互状态：0=none, 1=drag selection, 2=drag sel start, 3=drag sel end, 4=drag scrollbar, 5=drag ruler/cursor
         private int _dragMode = 0;
+        private double _dragAnchorRatio = 0.0;
+        private int _mouseDownX = 0;
+        private double _scrollDragOffset = 0.0;
 
-        public event EventHandler SelectionChanged;
-        public event EventHandler<double> PlayheadClicked;
+        // 缓存可见包络，避免仅游标移动时重算包络
+        private float[] _cachedEnv;
+        private int _cachedStartFrame = -1;
+        private int _cachedEndFrame = -1;
+        private int _cachedBarCount = -1;
+        private short[] _cachedSamplesRef;
 
-        public double StartRatio
+        public event EventHandler StateChanged;
+        public event EventHandler<double> CursorMovedByUser;
+        public event EventHandler ZoomChanged;
+
+        public double ZoomX { get { return _zoomX; } }
+        public double ZoomY { get { return _zoomY; } }
+        public double ViewSpan { get { return 1.0 / Math.Max(1.0, _zoomX); } }
+        public double ViewStart { get { return _viewStart; } }
+        public double ViewEnd { get { return Math.Min(1.0, _viewStart + ViewSpan); } }
+
+        public double CursorRatio
         {
-            get { return _startRatio; }
+            get { return _cursorRatio; }
             set
             {
-                double v = Math.Max(0.0, Math.Min(_endRatio - 0.005, value));
-                if (Math.Abs(v - _startRatio) > 0.0001)
+                double v = Clamp01(value);
+                if (Math.Abs(v - _cursorRatio) > 0.00001)
                 {
-                    _startRatio = v;
+                    _cursorRatio = v;
                     Invalidate();
-                    if (SelectionChanged != null) SelectionChanged(this, EventArgs.Empty);
+                    RaiseStateChanged();
                 }
             }
         }
 
-        public double EndRatio
-        {
-            get { return _endRatio; }
-            set
-            {
-                double v = Math.Min(1.0, Math.Max(_startRatio + 0.005, value));
-                if (Math.Abs(v - _endRatio) > 0.0001)
-                {
-                    _endRatio = v;
-                    Invalidate();
-                    if (SelectionChanged != null) SelectionChanged(this, EventArgs.Empty);
-                }
-            }
-        }
+        public bool HasSelection { get { return _hasSelection && (_selEnd - _selStart) > 0.0005; } }
+        public double SelectionStart { get { return _selStart; } }
+        public double SelectionEnd { get { return _selEnd; } }
 
         public float Gain
         {
@@ -566,104 +756,317 @@ namespace SystemAudioRecorder
             }
         }
 
-        public double PlayheadRatio
-        {
-            get { return _playheadRatio; }
-            set
-            {
-                if (Math.Abs(value - _playheadRatio) > 0.0005)
-                {
-                    _playheadRatio = value;
-                    Invalidate();
-                }
-            }
-        }
-
-        public WaveformTrimControl()
+        public WaveformEditorControl()
         {
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
-                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-            BackColor = Color.FromArgb(241, 245, 249);
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw |
+                     ControlStyles.Selectable, true);
+            BackColor = Color.FromArgb(15, 23, 42);
             Cursor = Cursors.Default;
         }
 
-        public void SetAudio(EditableWavAudio audio)
+        public void SetAudio(EditableWavAudio audio, bool resetView)
         {
             _audio = audio;
-            _startRatio = 0.0;
-            _endRatio = 1.0;
-            _playheadRatio = -1.0;
+            InvalidateEnvelopeCache();
+            if (resetView)
+            {
+                _zoomX = 1.0;
+                _zoomY = 1.0;
+                _viewStart = 0.0;
+                _cursorRatio = 0.0;
+                _hasSelection = false;
+                _selStart = 0.0;
+                _selEnd = 0.0;
+            }
+            else
+            {
+                _cursorRatio = Clamp01(_cursorRatio);
+                _hasSelection = false;
+                _selStart = 0.0;
+                _selEnd = 0.0;
+                ClampViewStart();
+            }
             Invalidate();
-            if (SelectionChanged != null) SelectionChanged(this, EventArgs.Empty);
+            RaiseZoomChanged();
+            RaiseStateChanged();
         }
 
-        public void ResetSelection()
+        public void InvalidateEnvelopeCache()
         {
-            _startRatio = 0.0;
-            _endRatio = 1.0;
-            Invalidate();
-            if (SelectionChanged != null) SelectionChanged(this, EventArgs.Empty);
+            _cachedEnv = null;
+            _cachedStartFrame = -1;
+            _cachedEndFrame = -1;
+            _cachedBarCount = -1;
+            _cachedSamplesRef = null;
         }
 
-        private RectangleF InnerRect()
+        public void SetZoomX(double newZoomX, double anchorRatio)
         {
-            float padX = 12f;
-            float padY = 10f;
-            return new RectangleF(padX, padY, Math.Max(20f, Width - padX * 2f), Math.Max(20f, Height - padY * 2f));
+            double clamped = Math.Max(1.0, Math.Min(64.0, newZoomX));
+            if (Math.Abs(clamped - _zoomX) < 0.01) return;
+
+            double oldSpan = ViewSpan;
+            double rel = (oldSpan > 0) ? ((anchorRatio - _viewStart) / oldSpan) : 0.5;
+            rel = Math.Max(0.0, Math.Min(1.0, rel));
+
+            _zoomX = clamped;
+            _viewStart = anchorRatio - rel * ViewSpan;
+            ClampViewStart();
+            Invalidate();
+            RaiseZoomChanged();
+        }
+
+        public void SetZoomY(double newZoomY)
+        {
+            double clamped = Math.Max(1.0, Math.Min(16.0, newZoomY));
+            if (Math.Abs(clamped - _zoomY) < 0.01) return;
+            _zoomY = clamped;
+            Invalidate();
+            RaiseZoomChanged();
+        }
+
+        public void ResetView()
+        {
+            _zoomX = 1.0;
+            _zoomY = 1.0;
+            _viewStart = 0.0;
+            Invalidate();
+            RaiseZoomChanged();
+        }
+
+        public void EnsureRatioVisible(double ratio)
+        {
+            if (_zoomX <= 1.001) return;
+            double span = ViewSpan;
+            if (ratio < _viewStart + span * 0.05)
+            {
+                _viewStart = ratio - span * 0.12;
+                ClampViewStart();
+                Invalidate();
+            }
+            else if (ratio > _viewStart + span * 0.95)
+            {
+                _viewStart = ratio - span * 0.20;
+                ClampViewStart();
+                Invalidate();
+            }
+        }
+
+        public void SetSelection(double startRatio, double endRatio)
+        {
+            double s = Clamp01(Math.Min(startRatio, endRatio));
+            double e = Clamp01(Math.Max(startRatio, endRatio));
+            if (e - s < 0.0005)
+            {
+                ClearSelection();
+                return;
+            }
+            _hasSelection = true;
+            _selStart = s;
+            _selEnd = e;
+            Invalidate();
+            RaiseStateChanged();
+        }
+
+        public void ClearSelection()
+        {
+            if (!_hasSelection) return;
+            _hasSelection = false;
+            _selStart = 0.0;
+            _selEnd = 0.0;
+            Invalidate();
+            RaiseStateChanged();
+        }
+
+        public void SetSelectionStartToCursor()
+        {
+            if (!_hasSelection)
+            {
+                double e = (_cursorRatio < 0.995) ? 1.0 : _cursorRatio;
+                SetSelection(_cursorRatio, e);
+            }
+            else if (_cursorRatio < _selEnd)
+            {
+                SetSelection(_cursorRatio, _selEnd);
+            }
+            else
+            {
+                SetSelection(_selEnd, _cursorRatio);
+            }
+        }
+
+        public void SetSelectionEndToCursor()
+        {
+            if (!_hasSelection)
+            {
+                double s = (_cursorRatio > 0.005) ? 0.0 : _cursorRatio;
+                SetSelection(s, _cursorRatio);
+            }
+            else if (_cursorRatio > _selStart)
+            {
+                SetSelection(_selStart, _cursorRatio);
+            }
+            else
+            {
+                SetSelection(_cursorRatio, _selStart);
+            }
+        }
+
+        private void ClampViewStart()
+        {
+            double maxStart = Math.Max(0.0, 1.0 - ViewSpan);
+            if (_viewStart < 0.0) _viewStart = 0.0;
+            if (_viewStart > maxStart) _viewStart = maxStart;
+        }
+
+        private static double Clamp01(double v)
+        {
+            return Math.Max(0.0, Math.Min(1.0, v));
+        }
+
+        private RectangleF RulerRect()
+        {
+            return new RectangleF(10f, 4f, Math.Max(20f, Width - 20f), 20f);
+        }
+
+        private RectangleF ScrollTrackRect()
+        {
+            return new RectangleF(10f, Height - 14f, Math.Max(20f, Width - 20f), 8f);
+        }
+
+        private RectangleF ScrollThumbRect()
+        {
+            RectangleF track = ScrollTrackRect();
+            float thumbW = Math.Max(28f, (float)(track.Width * ViewSpan));
+            double maxStart = Math.Max(0.0001, 1.0 - ViewSpan);
+            float tx = track.Left + (float)((_viewStart / maxStart) * (track.Width - thumbW));
+            if (_zoomX <= 1.001) tx = track.Left;
+            return new RectangleF(tx, track.Top, thumbW, track.Height);
+        }
+
+        private RectangleF WaveRect()
+        {
+            float top = 26f;
+            float bottom = (_zoomX > 1.001) ? (Height - 20f) : (Height - 10f);
+            return new RectangleF(10f, top, Math.Max(20f, Width - 20f), Math.Max(30f, bottom - top));
         }
 
         private float RatioToX(double r, RectangleF box)
         {
-            return box.Left + (float)(r * box.Width);
+            return box.Left + (float)(((r - _viewStart) / ViewSpan) * box.Width);
         }
 
         private double XToRatio(float x, RectangleF box)
         {
-            return Math.Max(0.0, Math.Min(1.0, (x - box.Left) / Math.Max(1f, box.Width)));
+            double rel = (x - box.Left) / Math.Max(1f, box.Width);
+            return Clamp01(_viewStart + rel * ViewSpan);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            if (_audio == null) return;
+
+            bool ctrl = (Control.ModifierKeys & Keys.Control) != 0;
+            bool shift = (Control.ModifierKeys & Keys.Shift) != 0;
+            RectangleF box = WaveRect();
+
+            if (ctrl)
+            {
+                double factor = e.Delta > 0 ? 1.4 : (1.0 / 1.4);
+                SetZoomY(_zoomY * factor);
+            }
+            else if (shift && _zoomX > 1.001)
+            {
+                double delta = (e.Delta > 0 ? -0.15 : 0.15) * ViewSpan;
+                _viewStart += delta;
+                ClampViewStart();
+                Invalidate();
+            }
+            else
+            {
+                double anchor = XToRatio(e.X, box);
+                double factor = e.Delta > 0 ? 1.5 : (1.0 / 1.5);
+                SetZoomX(_zoomX * factor, anchor);
+            }
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
+            Focus();
             if (e.Button != MouseButtons.Left || _audio == null) return;
 
-            RectangleF box = InnerRect();
-            float sx = RatioToX(_startRatio, box);
-            float ex = RatioToX(_endRatio, box);
-
-            float dStart = Math.Abs(e.X - sx);
-            float dEnd = Math.Abs(e.X - ex);
-
-            if (dStart <= 14f && dStart <= dEnd)
+            // 1. 底部滚动条交互
+            if (_zoomX > 1.001)
             {
-                _dragMode = 1;
-                Capture = true;
-            }
-            else if (dEnd <= 14f)
-            {
-                _dragMode = 2;
-                Capture = true;
-            }
-            else if (e.X >= box.Left && e.X <= box.Right)
-            {
-                double clicked = XToRatio(e.X, box);
-                if (clicked >= _startRatio && clicked <= _endRatio)
+                RectangleF track = ScrollTrackRect();
+                RectangleF trackHit = new RectangleF(track.X, track.Y - 4f, track.Width, track.Height + 8f);
+                if (trackHit.Contains(e.X, e.Y))
                 {
-                    if (PlayheadClicked != null) PlayheadClicked(this, clicked);
-                }
-                else if (clicked < _startRatio)
-                {
-                    _dragMode = 1;
+                    RectangleF thumb = ScrollThumbRect();
+                    if (e.X >= thumb.Left && e.X <= thumb.Right)
+                    {
+                        _scrollDragOffset = e.X - thumb.Left;
+                    }
+                    else
+                    {
+                        _scrollDragOffset = thumb.Width / 2f;
+                        UpdateScrollFromMouseX(e.X);
+                    }
+                    _dragMode = 4;
                     Capture = true;
-                    StartRatio = clicked;
+                    return;
                 }
-                else
+            }
+
+            RectangleF wave = WaveRect();
+            RectangleF ruler = RulerRect();
+
+            // 2. 顶部时间刻度尺：拖游标
+            if (e.Y <= ruler.Bottom + 2f)
+            {
+                double r = XToRatio(e.X, wave);
+                _dragMode = 5;
+                Capture = true;
+                _cursorRatio = r;
+                Invalidate();
+                RaiseStateChanged();
+                if (CursorMovedByUser != null) CursorMovedByUser(this, r);
+                return;
+            }
+
+            // 3. 检测是否点中现有选区边缘手柄
+            if (HasSelection)
+            {
+                float sx = RatioToX(_selStart, wave);
+                float ex = RatioToX(_selEnd, wave);
+                float ds = Math.Abs(e.X - sx);
+                float de = Math.Abs(e.X - ex);
+                if (ds <= 10f && ds <= de)
                 {
                     _dragMode = 2;
                     Capture = true;
-                    EndRatio = clicked;
+                    return;
+                }
+                if (de <= 10f)
+                {
+                    _dragMode = 3;
+                    Capture = true;
+                    return;
                 }
             }
+
+            // 4. 点波形区：先将游标落位；若按住拖动超过 4px 则拉出选区
+            double clicked = XToRatio(e.X, wave);
+            _mouseDownX = e.X;
+            _dragAnchorRatio = clicked;
+            _dragMode = 1;
+            Capture = true;
+            _cursorRatio = clicked;
+            Invalidate();
+            RaiseStateChanged();
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -671,46 +1074,122 @@ namespace SystemAudioRecorder
             base.OnMouseMove(e);
             if (_audio == null) return;
 
-            RectangleF box = InnerRect();
-            if (_dragMode == 1)
+            RectangleF wave = WaveRect();
+
+            if (_dragMode == 4)
             {
-                StartRatio = XToRatio(e.X, box);
-                Cursor = Cursors.SizeWE;
+                UpdateScrollFromMouseX(e.X);
+                return;
+            }
+            if (_dragMode == 5)
+            {
+                double r = XToRatio(e.X, wave);
+                _cursorRatio = r;
+                Invalidate();
+                RaiseStateChanged();
                 return;
             }
             if (_dragMode == 2)
             {
-                EndRatio = XToRatio(e.X, box);
+                double r = XToRatio(e.X, wave);
+                if (r < _selEnd - 0.0005)
+                {
+                    _selStart = r;
+                    _cursorRatio = r;
+                    Invalidate();
+                    RaiseStateChanged();
+                }
                 Cursor = Cursors.SizeWE;
                 return;
             }
-
-            float sx = RatioToX(_startRatio, box);
-            float ex = RatioToX(_endRatio, box);
-            if (Math.Abs(e.X - sx) <= 12f || Math.Abs(e.X - ex) <= 12f)
+            if (_dragMode == 3)
             {
+                double r = XToRatio(e.X, wave);
+                if (r > _selStart + 0.0005)
+                {
+                    _selEnd = r;
+                    _cursorRatio = r;
+                    Invalidate();
+                    RaiseStateChanged();
+                }
                 Cursor = Cursors.SizeWE;
+                return;
             }
-            else
+            if (_dragMode == 1)
             {
-                Cursor = Cursors.Hand;
+                if (Math.Abs(e.X - _mouseDownX) >= 4)
+                {
+                    double cur = XToRatio(e.X, wave);
+                    _hasSelection = true;
+                    _selStart = Math.Min(_dragAnchorRatio, cur);
+                    _selEnd = Math.Max(_dragAnchorRatio, cur);
+                    _cursorRatio = _selStart;
+                    Invalidate();
+                    RaiseStateChanged();
+                }
+                return;
             }
+
+            // Hover 指针提示
+            if (HasSelection)
+            {
+                float sx = RatioToX(_selStart, wave);
+                float ex = RatioToX(_selEnd, wave);
+                if (Math.Abs(e.X - sx) <= 10f || Math.Abs(e.X - ex) <= 10f)
+                {
+                    Cursor = Cursors.SizeWE;
+                    return;
+                }
+            }
+            Cursor = Cursors.IBeam;
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            int prevMode = _dragMode;
             if (_dragMode != 0)
             {
                 _dragMode = 0;
                 Capture = false;
             }
+
+            // 单击波形（未拖出选区）：精准移动游标，通知外层（播放中则无缝跳转）
+            if (prevMode == 1 && Math.Abs(e.X - _mouseDownX) < 4)
+            {
+                if (_hasSelection)
+                {
+                    _hasSelection = false;
+                    _selStart = 0.0;
+                    _selEnd = 0.0;
+                    Invalidate();
+                    RaiseStateChanged();
+                }
+                if (CursorMovedByUser != null) CursorMovedByUser(this, _cursorRatio);
+            }
+            else if (prevMode == 5)
+            {
+                if (CursorMovedByUser != null) CursorMovedByUser(this, _cursorRatio);
+            }
+        }
+
+        private void UpdateScrollFromMouseX(int mouseX)
+        {
+            RectangleF track = ScrollTrackRect();
+            RectangleF thumb = ScrollThumbRect();
+            float usable = Math.Max(1f, track.Width - thumb.Width);
+            double rel = (mouseX - _scrollDragOffset - track.Left) / usable;
+            rel = Math.Max(0.0, Math.Min(1.0, rel));
+            _viewStart = rel * Math.Max(0.0, 1.0 - ViewSpan);
+            ClampViewStart();
+            Invalidate();
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
             RectangleF outer = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
             using (GraphicsPath bgPath = UiDraw.RoundedRect(outer, 10f))
@@ -723,120 +1202,258 @@ namespace SystemAudioRecorder
                 GraphicsState saved = g.Save();
                 g.SetClip(bgPath);
 
-                RectangleF box = InnerRect();
-                float midY = box.Top + box.Height / 2f;
+                RectangleF ruler = RulerRect();
+                RectangleF wave = WaveRect();
+                float midY = wave.Top + wave.Height / 2f;
 
-                // 中心基准线
-                using (Pen centerPen = new Pen(Color.FromArgb(40, 148, 163, 184), 1f))
+                // 顶部时间刻度尺底色与分隔线
+                using (SolidBrush rulerBg = new SolidBrush(Color.FromArgb(20, 30, 48)))
+                using (Pen sepPen = new Pen(Color.FromArgb(36, 49, 71), 1f))
                 {
-                    g.DrawLine(centerPen, box.Left, midY, box.Right, midY);
+                    g.FillRectangle(rulerBg, 0, 0, Width, wave.Top - 1f);
+                    g.DrawLine(sepPen, 0, wave.Top - 1f, Width, wave.Top - 1f);
                 }
 
-                float sx = RatioToX(_startRatio, box);
-                float ex = RatioToX(_endRatio, box);
+                DrawTimeRuler(g, ruler, wave);
 
-                // 选中保留区域浅蓝底
-                using (SolidBrush selBg = new SolidBrush(Color.FromArgb(26, 59, 130, 246)))
+                // 中心 0dB 基准线与 ±50% 淡参考线
+                using (Pen centerPen = new Pen(Color.FromArgb(52, 148, 163, 184), 1f))
+                using (Pen subPen = new Pen(Color.FromArgb(22, 148, 163, 184), 1f))
                 {
-                    g.FillRectangle(selBg, sx, 0, Math.Max(1f, ex - sx), Height);
+                    g.DrawLine(centerPen, wave.Left, midY, wave.Right, midY);
+                    g.DrawLine(subPen, wave.Left, wave.Top + wave.Height * 0.25f, wave.Right, wave.Top + wave.Height * 0.25f);
+                    g.DrawLine(subPen, wave.Left, wave.Top + wave.Height * 0.75f, wave.Right, wave.Top + wave.Height * 0.75f);
                 }
 
-                // 绘制波形竖条
-                if (_audio != null && _audio.Envelope != null && _audio.Envelope.Length > 0)
+                // 选区高亮背景（橙红色柔和提示「已选中的中间段」）
+                if (HasSelection)
                 {
-                    float[] env = _audio.Envelope;
-                    int barCount = Math.Max(40, Math.Min(180, (int)(box.Width / 3f)));
-                    float stepW = box.Width / barCount;
-                    float barW = Math.Max(1.6f, stepW * 0.62f);
-                    float halfMaxH = box.Height * 0.46f;
+                    float sx = Math.Max(wave.Left, Math.Min(wave.Right, RatioToX(_selStart, wave)));
+                    float ex = Math.Max(wave.Left, Math.Min(wave.Right, RatioToX(_selEnd, wave)));
+                    if (ex > sx)
+                    {
+                        using (SolidBrush selFill = new SolidBrush(Color.FromArgb(52, 249, 115, 22)))
+                        {
+                            g.FillRectangle(selFill, sx, wave.Top, ex - sx, wave.Height);
+                        }
+                    }
+                }
 
-                    using (SolidBrush activeBrush = new SolidBrush(Color.FromArgb(96, 165, 250)))
+                // 动态高精波形绘制
+                if (_audio != null && _audio.TotalFrames > 0)
+                {
+                    int barCount = Math.Max(60, Math.Min(320, (int)(wave.Width / 2.6f)));
+                    int fStart = (int)Math.Floor(_viewStart * _audio.TotalFrames);
+                    int fEnd = (int)Math.Ceiling(ViewEnd * _audio.TotalFrames);
+                    if (fEnd <= fStart) fEnd = Math.Min(_audio.TotalFrames, fStart + 1);
+
+                    if (_cachedEnv == null || _cachedSamplesRef != _audio.Samples ||
+                        _cachedStartFrame != fStart || _cachedEndFrame != fEnd || _cachedBarCount != barCount)
+                    {
+                        _cachedEnv = _audio.ComputeVisibleEnvelope(fStart, fEnd, barCount);
+                        _cachedStartFrame = fStart;
+                        _cachedEndFrame = fEnd;
+                        _cachedBarCount = barCount;
+                        _cachedSamplesRef = _audio.Samples;
+                    }
+
+                    float stepW = wave.Width / barCount;
+                    float barW = Math.Max(1.4f, stepW * 0.65f);
+                    float halfMaxH = wave.Height * 0.46f;
+
+                    using (SolidBrush normalBrush = new SolidBrush(Color.FromArgb(96, 165, 250)))
+                    using (SolidBrush selectedBrush = new SolidBrush(Color.FromArgb(251, 146, 60)))
                     using (SolidBrush clipBrush = new SolidBrush(Color.FromArgb(248, 113, 113)))
-                    using (SolidBrush dimBrush = new SolidBrush(Color.FromArgb(71, 85, 105)))
                     {
                         for (int i = 0; i < barCount; i++)
                         {
-                            double r = (i + 0.5) / barCount;
-                            int idx0 = (int)((double)i * env.Length / barCount);
-                            int idx1 = Math.Max(idx0 + 1, (int)((double)(i + 1) * env.Length / barCount));
-                            float peak = 0f;
-                            for (int k = idx0; k < idx1 && k < env.Length; k++)
-                            {
-                                if (env[k] > peak) peak = env[k];
-                            }
+                            double r = _viewStart + ((i + 0.5) / barCount) * ViewSpan;
+                            float rawPeak = _cachedEnv[i];
+                            float trueLevel = rawPeak * _gain;
+                            bool clipped = trueLevel > 1.0f;
 
-                            float scaled = peak * _gain;
-                            bool clipped = scaled > 1.0f;
-                            float amp = Math.Min(1.0f, scaled);
-                            float h = Math.Max(2f, amp * halfMaxH * 2f);
-                            float bx = box.Left + i * stepW + (stepW - barW) / 2f;
+                            // 纵向放大只影响显示高度，不误触发爆音红线
+                            float displayAmp = Math.Min(1.0f, (float)(trueLevel * _zoomY));
+                            float h = Math.Max(2f, displayAmp * halfMaxH * 2f);
+                            float bx = wave.Left + i * stepW + (stepW - barW) / 2f;
                             float by = midY - h / 2f;
 
-                            bool inSel = (r >= _startRatio && r <= _endRatio);
-                            SolidBrush b = !inSel ? dimBrush : (clipped ? clipBrush : activeBrush);
+                            bool inSel = HasSelection && (r >= _selStart && r <= _selEnd);
+                            SolidBrush b = clipped ? clipBrush : (inSel ? selectedBrush : normalBrush);
                             g.FillRectangle(b, bx, by, barW, h);
                         }
                     }
                 }
 
-                // 两侧将被裁掉的区域暗色遮罩
-                using (SolidBrush maskBrush = new SolidBrush(Color.FromArgb(135, 9, 13, 22)))
+                // 选区左右边线与小手柄
+                if (HasSelection)
                 {
-                    if (sx > 0) g.FillRectangle(maskBrush, 0, 0, sx, Height);
-                    if (ex < Width) g.FillRectangle(maskBrush, ex, 0, Width - ex, Height);
+                    float sx = RatioToX(_selStart, wave);
+                    float ex = RatioToX(_selEnd, wave);
+                    if (sx >= wave.Left - 2f && sx <= wave.Right + 2f) DrawSelEdge(g, sx, wave, true);
+                    if (ex >= wave.Left - 2f && ex <= wave.Right + 2f) DrawSelEdge(g, ex, wave, false);
                 }
 
-                // 试听进度红线
-                if (_playheadRatio >= _startRatio && _playheadRatio <= _endRatio)
+                // 常驻游标（亮黄竖线 + 顶部黄色倒三角标头 + 跟随游标的时间标签）
+                if (_cursorRatio >= _viewStart - 0.002 && _cursorRatio <= ViewEnd + 0.002)
                 {
-                    float px = RatioToX(_playheadRatio, box);
-                    using (Pen playPen = new Pen(Color.FromArgb(248, 250, 252), 1.8f))
+                    float cx = RatioToX(_cursorRatio, wave);
+                    using (Pen curPen = new Pen(Color.FromArgb(250, 204, 21), 2.0f))
                     {
-                        g.DrawLine(playPen, px, 2, px, Height - 2);
+                        g.DrawLine(curPen, cx, ruler.Bottom - 2f, cx, wave.Bottom);
+                    }
+                    PointF[] head = new PointF[]
+                    {
+                        new PointF(cx - 6f, ruler.Top + 4f),
+                        new PointF(cx + 6f, ruler.Top + 4f),
+                        new PointF(cx, ruler.Bottom - 1f)
+                    };
+                    using (SolidBrush hb = new SolidBrush(Color.FromArgb(250, 204, 21)))
+                    {
+                        g.FillPolygon(hb, head);
+                    }
+
+                    if (_audio != null && _audio.TotalFrames > 0)
+                    {
+                        double curSec = _cursorRatio * _audio.DurationSeconds;
+                        string curText = FormatCursorBadgeTime(curSec);
+                        using (Font cf = new Font("Consolas", 8.2f, FontStyle.Bold))
+                        {
+                            SizeF sz = g.MeasureString(curText, cf);
+                            float bw = sz.Width + 8f;
+                            float bh = sz.Height + 2f;
+                            float bx = cx + 5f;
+                            if (bx + bw > wave.Right - 2f)
+                            {
+                                bx = cx - bw - 5f;
+                            }
+                            if (bx < wave.Left + 2f)
+                            {
+                                bx = wave.Left + 2f;
+                            }
+                            float by = wave.Top + 4f;
+                            RectangleF badgeRect = new RectangleF(bx, by, bw, bh);
+                            using (GraphicsPath bp = UiDraw.RoundedRect(badgeRect, 4f))
+                            using (SolidBrush bgb = new SolidBrush(Color.FromArgb(232, 15, 23, 42)))
+                            using (Pen bpen = new Pen(Color.FromArgb(220, 250, 204, 21), 1f))
+                            using (SolidBrush tf = new SolidBrush(Color.FromArgb(254, 240, 138)))
+                            {
+                                g.FillPath(bgb, bp);
+                                g.DrawPath(bpen, bp);
+                                g.DrawString(curText, cf, tf, bx + 4f, by + 1f);
+                            }
+                        }
                     }
                 }
 
-                // 左右拖拽手柄
-                DrawHandle(g, sx, true);
-                DrawHandle(g, ex, false);
+                // 横向放大后显示底部迷你滚动条
+                if (_zoomX > 1.001)
+                {
+                    RectangleF track = ScrollTrackRect();
+                    RectangleF thumb = ScrollThumbRect();
+                    using (GraphicsPath tp = UiDraw.RoundedRect(track, 4f))
+                    using (SolidBrush tb = new SolidBrush(Color.FromArgb(30, 41, 59)))
+                    using (GraphicsPath thp = UiDraw.RoundedRect(thumb, 4f))
+                    using (SolidBrush thb = new SolidBrush(Color.FromArgb(100, 116, 139)))
+                    {
+                        g.FillPath(tb, tp);
+                        g.FillPath(thb, thp);
+                    }
+                }
 
                 g.Restore(saved);
             }
         }
 
-        private void DrawHandle(Graphics g, float x, bool isLeft)
+        private void DrawTimeRuler(Graphics g, RectangleF ruler, RectangleF wave)
         {
-            Color c = Color.FromArgb(59, 130, 246);
-            using (Pen linePen = new Pen(c, 2.2f))
+            if (_audio == null || _audio.DurationSeconds <= 0.001) return;
+
+            double totalSec = _audio.DurationSeconds;
+            double visStartSec = _viewStart * totalSec;
+            double visEndSec = ViewEnd * totalSec;
+            double visDur = Math.Max(0.01, visEndSec - visStartSec);
+
+            double[] steps = { 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300 };
+            double stepSec = 1.0;
+            for (int i = 0; i < steps.Length; i++)
             {
-                g.DrawLine(linePen, x, 0, x, Height);
+                if (visDur / steps[i] <= 8.5)
+                {
+                    stepSec = steps[i];
+                    break;
+                }
+                stepSec = steps[i];
             }
 
-            float tabW = 12f;
-            float tabH = 22f;
-            float tx = isLeft ? x : (x - tabW);
-            float ty = (Height - tabH) / 2f;
-            RectangleF tab = new RectangleF(tx, ty, tabW, tabH);
-
-            using (GraphicsPath tp = UiDraw.RoundedRect(tab, 4f))
-            using (SolidBrush tb = new SolidBrush(c))
+            double firstTick = Math.Ceiling(visStartSec / stepSec) * stepSec;
+            using (Font rf = new Font("Consolas", 7.5f, FontStyle.Regular))
+            using (SolidBrush txtBrush = new SolidBrush(Color.FromArgb(148, 163, 184)))
+            using (Pen tickPen = new Pen(Color.FromArgb(71, 85, 105), 1f))
             {
-                g.FillPath(tb, tp);
-            }
+                for (double t = firstTick; t <= visEndSec + 0.0001; t += stepSec)
+                {
+                    double r = t / totalSec;
+                    float x = RatioToX(r, wave);
+                    if (x < wave.Left - 1f || x > wave.Right + 1f) continue;
 
-            // 手柄里的两道小抓纹
-            using (Pen grip = new Pen(Color.FromArgb(215, 255, 255, 255), 1.1f))
-            {
-                float gx = tab.X + tab.Width / 2f;
-                g.DrawLine(grip, gx - 1.5f, ty + 6f, gx - 1.5f, ty + tabH - 6f);
-                g.DrawLine(grip, gx + 1.5f, ty + 6f, gx + 1.5f, ty + tabH - 6f);
+                    g.DrawLine(tickPen, x, ruler.Bottom - 5f, x, ruler.Bottom);
+                    string label = FormatRulerTime(t, stepSec < 1.0);
+                    g.DrawString(label, rf, txtBrush, x + 2f, ruler.Top + 2f);
+                }
             }
+        }
+
+        private void DrawSelEdge(Graphics g, float x, RectangleF wave, bool isLeft)
+        {
+            Color c = Color.FromArgb(249, 115, 22);
+            using (Pen pen = new Pen(c, 2.0f))
+            {
+                g.DrawLine(pen, x, wave.Top, x, wave.Bottom);
+            }
+            float tw = 9f;
+            float th = 18f;
+            float tx = isLeft ? x : (x - tw);
+            float ty = wave.Top + (wave.Height - th) / 2f;
+            using (GraphicsPath p = UiDraw.RoundedRect(new RectangleF(tx, ty, tw, th), 3f))
+            using (SolidBrush b = new SolidBrush(c))
+            {
+                g.FillPath(b, p);
+            }
+        }
+
+        private static string FormatRulerTime(double sec, bool showTenths)
+        {
+            if (sec < 0) sec = 0;
+            int mins = (int)(sec / 60.0);
+            double rem = sec - mins * 60.0;
+            return showTenths
+                ? string.Format("{0:00}:{1:00.0}", mins, rem)
+                : string.Format("{0:00}:{1:00}", mins, (int)Math.Round(rem));
+        }
+
+        private static string FormatCursorBadgeTime(double sec)
+        {
+            if (sec < 0) sec = 0;
+            int mins = (int)(sec / 60.0);
+            double rem = sec - mins * 60.0;
+            return string.Format("{0:00}:{1:00.00}", mins, rem);
+        }
+
+        private void RaiseStateChanged()
+        {
+            if (StateChanged != null) StateChanged(this, EventArgs.Empty);
+        }
+
+        private void RaiseZoomChanged()
+        {
+            if (ZoomChanged != null) ZoomChanged(this, EventArgs.Empty);
         }
     }
 
     #endregion
 
-    #region 简易编辑窗口（剪切 + 调整音量）
+    #region 简易编辑窗口（横纵缩放 + 暂停游标原地停留 + 删左/删右/中间剪切 + 音量）
 
     internal sealed class AudioEditorForm : Form
     {
@@ -844,25 +1461,49 @@ namespace SystemAudioRecorder
         private EditableWavAudio _audio;
         private readonly WaveOutPlayer _player = new WaveOutPlayer();
         private System.Windows.Forms.Timer _playTimer;
+        private bool _isPlaying = false;
 
+        // Header
         private Label _lblFileName;
         private Label _lblFileMeta;
         private PillButton _btnLoadOther;
         private Panel _divider;
 
-        private WaveformTrimControl _waveform;
-        private Label _lblStartTime;
-        private Label _lblKeepDuration;
-        private Label _lblEndTime;
-        private PillButton _btnResetTrim;
+        // Zoom & Cursor readout bar
+        private Label _lblZoomXCap;
+        private PillButton _btnZoomXOut;
+        private Label _lblZoomXVal;
+        private PillButton _btnZoomXIn;
 
-        private PillButton _btnPlay;
+        private Label _lblZoomYCap;
+        private PillButton _btnZoomYOut;
+        private Label _lblZoomYVal;
+        private PillButton _btnZoomYIn;
+        private PillButton _btnResetZoom;
+
+        private Label _lblCursorReadout;
+
+        // Waveform
+        private WaveformEditorControl _waveform;
+
+        // Transport & Cut bar
+        private PillButton _btnPlayPause;
+        private PillButton _btnDelLeft;
+        private PillButton _btnDelRight;
+        private PillButton _btnMarkStart;
+        private PillButton _btnMarkEnd;
+        private PillButton _btnCutMid;
+        private PillButton _btnSplitTwo;
+        private PillButton _btnUndo;
+
+        // Volume bar
         private Label _lblVolCaption;
         private TrackBar _trkVolume;
         private Label _lblVolValue;
         private PillButton _btnAutoVol;
         private PillButton _btnResetVol;
 
+        // Bottom bar
         private Label _lblHint;
         private PillButton _btnOverwrite;
         private PillButton _btnSaveAs;
@@ -880,20 +1521,23 @@ namespace SystemAudioRecorder
             }
 
             AutoScaleMode = AutoScaleMode.None;
-            Text = "简易编辑 · 剪切与音量";
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = false;
-            MinimizeBox = false;
+            Text = "简易编辑 · 波形剪切与音量";
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = true;
+            MinimizeBox = true;
             StartPosition = FormStartPosition.CenterParent;
             BackColor = Color.FromArgb(248, 249, 251);
+            KeyPreview = true;
 
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
             BuildControls();
+            ClientSize = new Size(S(740), S(448));
+            MinimumSize = new Size(S(680), S(430));
             LayoutControls();
 
             _playTimer = new System.Windows.Forms.Timer();
-            _playTimer.Interval = 35;
+            _playTimer.Interval = 30;
             _playTimer.Tick += OnPlayTimerTick;
 
             if (!string.IsNullOrEmpty(initialWavPath) && File.Exists(initialWavPath))
@@ -920,6 +1564,24 @@ namespace SystemAudioRecorder
             };
         }
 
+        private PillButton CreateDangerTintButton(string text, Font font)
+        {
+            return new PillButton
+            {
+                Text = text,
+                Font = font,
+                NormalBack = Color.FromArgb(255, 247, 237),
+                HoverBack = Color.FromArgb(255, 237, 213),
+                PressBack = Color.FromArgb(254, 215, 170),
+                DisabledBack = Color.FromArgb(241, 245, 249),
+                BorderColor = Color.FromArgb(253, 186, 116),
+                NormalFore = Color.FromArgb(194, 65, 12),
+                DisabledFore = Color.FromArgb(148, 163, 184),
+                CornerRadius = S(6),
+                IconMode = 0
+            };
+        }
+
         private void BuildControls()
         {
             _toolTip = new ToolTip();
@@ -928,9 +1590,11 @@ namespace SystemAudioRecorder
             Font smallFont = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular);
             Font tinyFont = new Font("Microsoft YaHei UI", 8.0f, FontStyle.Regular);
             Font monoFont = new Font("Consolas", 9.0f, FontStyle.Regular);
+            Font monoBoldFont = new Font("Consolas", 9.0f, FontStyle.Bold);
             Font btnPrimaryFont = new Font("Microsoft YaHei UI", 9.0f, FontStyle.Bold);
-            Font btnSmallFont = new Font("Microsoft YaHei UI", 8.3f, FontStyle.Regular);
+            Font btnSmallFont = new Font("Microsoft YaHei UI", 8.2f, FontStyle.Regular);
 
+            // Header
             _lblFileName = new Label
             {
                 Text = "尚未载入音频",
@@ -942,7 +1606,7 @@ namespace SystemAudioRecorder
 
             _lblFileMeta = new Label
             {
-                Text = "拖动波形两侧蓝条设置保留区间，下方调整音量",
+                Text = "空格播放/暂停(游标留在原地) · 滚轮横向放大 · Ctrl+滚轮纵向放大",
                 Font = tinyFont,
                 ForeColor = Color.FromArgb(107, 114, 128),
                 AutoSize = true,
@@ -954,52 +1618,90 @@ namespace SystemAudioRecorder
 
             _divider = new Panel { BackColor = Color.FromArgb(229, 231, 235) };
 
-            _waveform = new WaveformTrimControl();
-            _waveform.SelectionChanged += delegate { StopPlayback(); UpdateTimeReadout(); };
-            _waveform.PlayheadClicked += delegate(object s, double ratio) { StartPlaybackFromRatio(ratio); };
+            // Zoom Bar
+            _lblZoomXCap = new Label { Text = "横向", Font = tinyFont, ForeColor = Color.FromArgb(71, 85, 105), AutoSize = true, BackColor = Color.Transparent };
+            _btnZoomXOut = CreateSecondaryButton("−", btnSmallFont);
+            _btnZoomXOut.Click += delegate { _waveform.SetZoomX(_waveform.ZoomX / 2.0, _waveform.CursorRatio); };
+            _lblZoomXVal = new Label { Text = "1x", Font = monoFont, ForeColor = Color.FromArgb(30, 41, 59), TextAlign = ContentAlignment.MiddleCenter, BackColor = Color.Transparent };
+            _btnZoomXIn = CreateSecondaryButton("+", btnSmallFont);
+            _btnZoomXIn.Click += delegate { _waveform.SetZoomX(_waveform.ZoomX * 2.0, _waveform.CursorRatio); };
 
-            _lblStartTime = new Label
-            {
-                Text = "开始 00:00.0",
-                Font = monoFont,
-                ForeColor = Color.FromArgb(71, 85, 105),
-                AutoSize = true,
-                BackColor = Color.Transparent
-            };
+            _lblZoomYCap = new Label { Text = "纵向", Font = tinyFont, ForeColor = Color.FromArgb(71, 85, 105), AutoSize = true, BackColor = Color.Transparent };
+            _btnZoomYOut = CreateSecondaryButton("−", btnSmallFont);
+            _btnZoomYOut.Click += delegate { _waveform.SetZoomY(_waveform.ZoomY / 2.0); };
+            _lblZoomYVal = new Label { Text = "1x", Font = monoFont, ForeColor = Color.FromArgb(30, 41, 59), TextAlign = ContentAlignment.MiddleCenter, BackColor = Color.Transparent };
+            _btnZoomYIn = CreateSecondaryButton("+", btnSmallFont);
+            _btnZoomYIn.Click += delegate { _waveform.SetZoomY(_waveform.ZoomY * 2.0); };
 
-            _lblKeepDuration = new Label
+            _btnResetZoom = CreateSecondaryButton("还原视图", btnSmallFont);
+            _btnResetZoom.Click += delegate { _waveform.ResetView(); };
+
+            _lblCursorReadout = new Label
             {
-                Text = "保留 00:00.0",
-                Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Bold),
+                Text = "游标 00:00.00",
+                Font = monoBoldFont,
                 ForeColor = Color.FromArgb(37, 99, 235),
                 AutoSize = true,
+                TextAlign = ContentAlignment.MiddleRight,
                 BackColor = Color.Transparent
             };
 
-            _lblEndTime = new Label
+            // Waveform
+            _waveform = new WaveformEditorControl();
+            _waveform.StateChanged += delegate { UpdateReadoutAndButtons(); };
+            _waveform.ZoomChanged += delegate { UpdateZoomLabels(); };
+            _waveform.CursorMovedByUser += delegate(object s, double r)
             {
-                Text = "结束 00:00.0",
-                Font = monoFont,
-                ForeColor = Color.FromArgb(71, 85, 105),
-                AutoSize = true,
-                BackColor = Color.Transparent
+                if (_isPlaying)
+                {
+                    StartPlaybackFromCursor();
+                }
             };
 
-            _btnResetTrim = CreateSecondaryButton("重置区间", btnSmallFont);
-            _btnResetTrim.Click += delegate { _waveform.ResetSelection(); };
-
-            _btnPlay = CreateSecondaryButton("▶ 试听选区", btnSmallFont);
-            _btnPlay.Click += delegate { TogglePlayback(); };
-
-            _lblVolCaption = new Label
+            // Transport & Cut Row
+            _btnPlayPause = new PillButton
             {
-                Text = "音量",
-                Font = smallFont,
-                ForeColor = Color.FromArgb(51, 65, 85),
-                AutoSize = true,
-                BackColor = Color.Transparent
+                Text = "▶ 播放",
+                Font = btnSmallFont,
+                NormalBack = Color.FromArgb(37, 99, 235),
+                HoverBack = Color.FromArgb(29, 78, 216),
+                PressBack = Color.FromArgb(30, 64, 175),
+                CornerRadius = S(6),
+                IconMode = 0
             };
+            _btnPlayPause.Click += delegate { TogglePlayPause(); };
+            _toolTip.SetToolTip(_btnPlayPause, "播放/暂停（空格键），暂停时游标留在当前位置");
 
+            _btnDelLeft = CreateDangerTintButton("删左边", btnSmallFont);
+            _btnDelLeft.Click += delegate { DoDeleteLeft(); };
+            _toolTip.SetToolTip(_btnDelLeft, "删除游标左侧的所有音频");
+
+            _btnDelRight = CreateDangerTintButton("删右边", btnSmallFont);
+            _btnDelRight.Click += delegate { DoDeleteRight(); };
+            _toolTip.SetToolTip(_btnDelRight, "删除游标右侧的所有音频");
+
+            _btnMarkStart = CreateSecondaryButton("起点 [", btnSmallFont);
+            _btnMarkStart.Click += delegate { _waveform.SetSelectionStartToCursor(); };
+            _toolTip.SetToolTip(_btnMarkStart, "把当前游标设为中间选区的起点");
+
+            _btnMarkEnd = CreateSecondaryButton("终点 ]", btnSmallFont);
+            _btnMarkEnd.Click += delegate { _waveform.SetSelectionEndToCursor(); };
+            _toolTip.SetToolTip(_btnMarkEnd, "把当前游标设为中间选区的终点");
+
+            _btnCutMid = CreateDangerTintButton("剪掉中间", btnSmallFont);
+            _btnCutMid.Click += delegate { DoCutMiddleSelection(); };
+            _toolTip.SetToolTip(_btnCutMid, "剪掉橙色选中的中间片段，前后无缝拼接（也可直接按 Delete）");
+
+            _btnSplitTwo = CreateSecondaryButton("从游标切分", btnSmallFont);
+            _btnSplitTwo.Click += delegate { DoSplitAtCursor(); };
+            _toolTip.SetToolTip(_btnSplitTwo, "以游标为中心一刀切成前后两段 WAV 文件直接保存");
+
+            _btnUndo = CreateSecondaryButton("撤销", btnSmallFont);
+            _btnUndo.Click += delegate { DoUndo(); };
+            _toolTip.SetToolTip(_btnUndo, "撤销上一步剪切或删除（Ctrl+Z）");
+
+            // Volume Row
+            _lblVolCaption = new Label { Text = "音量", Font = smallFont, ForeColor = Color.FromArgb(51, 65, 85), AutoSize = true, BackColor = Color.Transparent };
             _trkVolume = new TrackBar
             {
                 Minimum = 0,
@@ -1012,25 +1714,18 @@ namespace SystemAudioRecorder
             };
             _trkVolume.ValueChanged += delegate { OnVolumeSliderChanged(); };
 
-            _lblVolValue = new Label
-            {
-                Text = "100% (0.0 dB)",
-                Font = monoFont,
-                ForeColor = Color.FromArgb(30, 41, 59),
-                AutoSize = true,
-                BackColor = Color.Transparent
-            };
-
+            _lblVolValue = new Label { Text = "100% (0.0 dB)", Font = monoFont, ForeColor = Color.FromArgb(30, 41, 59), AutoSize = true, BackColor = Color.Transparent };
             _btnAutoVol = CreateSecondaryButton("自动平衡", btnSmallFont);
             _btnAutoVol.Click += delegate { AutoNormalizeVolume(); };
-            _toolTip.SetToolTip(_btnAutoVol, "自动把选区声音调到合适响度，不破音");
+            _toolTip.SetToolTip(_btnAutoVol, "自动把声音调到合适响度且不破音");
 
             _btnResetVol = CreateSecondaryButton("还原", btnSmallFont);
             _btnResetVol.Click += delegate { _trkVolume.Value = 100; };
 
+            // Bottom
             _lblHint = new Label
             {
-                Text = "提示：拖动左右蓝色手柄剪切头尾；标红表示音量过高可能破音",
+                Text = "点波形落游标，按住拖选中间区域；空格播放/暂停(游标不动)，Ctrl+Z 撤销",
                 Font = tinyFont,
                 ForeColor = Color.FromArgb(107, 114, 128),
                 AutoEllipsis = true,
@@ -1055,52 +1750,106 @@ namespace SystemAudioRecorder
             Controls.AddRange(new Control[]
             {
                 _lblFileName, _lblFileMeta, _btnLoadOther, _divider,
+                _lblZoomXCap, _btnZoomXOut, _lblZoomXVal, _btnZoomXIn,
+                _lblZoomYCap, _btnZoomYOut, _lblZoomYVal, _btnZoomYIn,
+                _btnResetZoom, _lblCursorReadout,
                 _waveform,
-                _lblStartTime, _lblKeepDuration, _lblEndTime, _btnResetTrim,
-                _btnPlay,
+                _btnPlayPause, _btnDelLeft, _btnDelRight, _btnMarkStart, _btnMarkEnd, _btnCutMid, _btnSplitTwo, _btnUndo,
                 _lblVolCaption, _trkVolume, _lblVolValue, _btnAutoVol, _btnResetVol,
                 _lblHint, _btnOverwrite, _btnSaveAs
             });
         }
 
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (_waveform != null) LayoutControls();
+        }
+
         private void LayoutControls()
         {
-            int pad = S(20);
-            int width = S(540);
+            int pad = S(18);
+            int width = Math.Max(S(640), ClientSize.Width);
+            int height = Math.Max(S(400), ClientSize.Height);
             int contentW = width - pad * 2;
+            int smallBtnH = S(26);
             int y = pad;
 
-            // Header
+            // 1. Header
             int loadBtnW = S(80);
-            int smallBtnH = S(26);
             _btnLoadOther.SetBounds(pad + contentW - loadBtnW, y + S(4), loadBtnW, smallBtnH);
             _lblFileName.SetBounds(pad, y, contentW - loadBtnW - S(12), S(20));
             _lblFileMeta.Location = new Point(pad, y + S(22));
-            y += S(42) + S(10);
+            y += S(42) + S(8);
 
             _divider.SetBounds(pad, y, contentW, Math.Max(1, S(1)));
-            y += S(14);
+            y += S(10);
 
-            // Waveform box
-            int waveH = S(112);
+            // 2. Zoom & Cursor Bar
+            int zBtnW = S(24);
+            int zValW = S(36);
+            int x = pad;
+
+            _lblZoomXCap.Location = new Point(x, y + (smallBtnH - _lblZoomXCap.PreferredHeight) / 2);
+            x = _lblZoomXCap.Right + S(4);
+            _btnZoomXOut.SetBounds(x, y, zBtnW, smallBtnH);
+            x += zBtnW + S(2);
+            _lblZoomXVal.SetBounds(x, y, zValW, smallBtnH);
+            x += zValW + S(2);
+            _btnZoomXIn.SetBounds(x, y, zBtnW, smallBtnH);
+            x += zBtnW + S(14);
+
+            _lblZoomYCap.Location = new Point(x, y + (smallBtnH - _lblZoomYCap.PreferredHeight) / 2);
+            x = _lblZoomYCap.Right + S(4);
+            _btnZoomYOut.SetBounds(x, y, zBtnW, smallBtnH);
+            x += zBtnW + S(2);
+            _lblZoomYVal.SetBounds(x, y, zValW, smallBtnH);
+            x += zValW + S(2);
+            _btnZoomYIn.SetBounds(x, y, zBtnW, smallBtnH);
+            x += zBtnW + S(10);
+
+            int resetZoomW = S(68);
+            _btnResetZoom.SetBounds(x, y, resetZoomW, smallBtnH);
+
+            _lblCursorReadout.Location = new Point(pad + contentW - _lblCursorReadout.PreferredWidth, y + (smallBtnH - _lblCursorReadout.PreferredHeight) / 2);
+            y += smallBtnH + S(8);
+
+            // Bottom sections height calculation so waveform fills remaining space cleanly
+            int bottomFixedH = S(10) + smallBtnH + S(14) + S(28) + S(12) + S(18) + S(10) + S(34) + pad;
+            int waveH = Math.Max(S(118), height - y - bottomFixedH);
+
+            // 3. Waveform
             _waveform.SetBounds(pad, y, contentW, waveH);
             y += waveH + S(10);
 
-            // Trim time row + Play button
-            int playBtnW = S(92);
-            int resetTrimW = S(68);
-            _btnPlay.SetBounds(pad, y, playBtnW, smallBtnH);
-            _btnResetTrim.SetBounds(pad + contentW - resetTrimW, y, resetTrimW, smallBtnH);
+            // 4. Transport & Cut Row
+            int bx = pad;
+            int gap = S(6);
+            int playW = S(78);
+            int delW = S(62);
+            int markW = S(58);
+            int cutMidW = S(72);
+            int splitW = S(84);
+            int undoW = S(58);
 
-            int midAreaX = _btnPlay.Right + S(12);
-            int midAreaW = _btnResetTrim.Left - midAreaX - S(12);
-            int lblY = y + (smallBtnH - _lblStartTime.PreferredHeight) / 2;
-            _lblStartTime.Location = new Point(midAreaX, lblY);
-            _lblKeepDuration.Location = new Point(midAreaX + (midAreaW - _lblKeepDuration.PreferredWidth) / 2, lblY);
-            _lblEndTime.Location = new Point(midAreaX + midAreaW - _lblEndTime.PreferredWidth, lblY);
-            y += smallBtnH + S(16);
+            _btnPlayPause.SetBounds(bx, y, playW, smallBtnH);
+            bx += playW + S(10);
+            _btnDelLeft.SetBounds(bx, y, delW, smallBtnH);
+            bx += delW + gap;
+            _btnDelRight.SetBounds(bx, y, delW, smallBtnH);
+            bx += delW + S(10);
+            _btnMarkStart.SetBounds(bx, y, markW, smallBtnH);
+            bx += markW + gap;
+            _btnMarkEnd.SetBounds(bx, y, markW, smallBtnH);
+            bx += markW + gap;
+            _btnCutMid.SetBounds(bx, y, cutMidW, smallBtnH);
+            bx += cutMidW + S(10);
+            _btnSplitTwo.SetBounds(bx, y, splitW, smallBtnH);
 
-            // Volume row
+            _btnUndo.SetBounds(pad + contentW - undoW, y, undoW, smallBtnH);
+            y += smallBtnH + S(14);
+
+            // 5. Volume Row
             int rowH = S(28);
             int resetVolW = S(48);
             int autoVolW = S(68);
@@ -1108,83 +1857,440 @@ namespace SystemAudioRecorder
             _btnAutoVol.SetBounds(_btnResetVol.Left - autoVolW - S(6), y + S(1), autoVolW, smallBtnH);
 
             _lblVolCaption.Location = new Point(pad, y + (rowH - _lblVolCaption.PreferredHeight) / 2);
-            int valW = S(108);
+            int valW = S(112);
             _lblVolValue.Location = new Point(_btnAutoVol.Left - valW - S(4), y + (rowH - _lblVolValue.PreferredHeight) / 2);
 
             int trkX = _lblVolCaption.Right + S(8);
             int trkW = Math.Max(S(100), _lblVolValue.Left - trkX - S(6));
             _trkVolume.SetBounds(trkX, y + S(2), trkW, S(24));
-            y += rowH + S(16);
+            y += rowH + S(12);
 
-            // Hint + Bottom Action Buttons
+            // 6. Hint + Action Buttons
             _lblHint.SetBounds(pad, y, contentW, S(18));
-            y += S(18) + S(12);
+            y += S(18) + S(10);
 
             int saveAsW = S(100);
             int overwriteW = S(88);
             int actionH = S(34);
             _btnSaveAs.SetBounds(pad + contentW - saveAsW, y, saveAsW, actionH);
             _btnOverwrite.SetBounds(_btnSaveAs.Left - overwriteW - S(8), y, overwriteW, actionH);
-            y += actionH + pad;
-
-            ClientSize = new Size(width, y);
         }
 
-        private void RepositionTimeLabels()
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
-            int midAreaX = _btnPlay.Right + S(12);
-            int midAreaW = _btnResetTrim.Left - midAreaX - S(12);
-            int lblY = _btnPlay.Top + (_btnPlay.Height - _lblStartTime.PreferredHeight) / 2;
-            _lblStartTime.Location = new Point(midAreaX, lblY);
-            _lblKeepDuration.Location = new Point(midAreaX + (midAreaW - _lblKeepDuration.PreferredWidth) / 2, lblY);
-            _lblEndTime.Location = new Point(midAreaX + midAreaW - _lblEndTime.PreferredWidth, lblY);
+            if (_audio != null)
+            {
+                if (keyData == Keys.Space)
+                {
+                    TogglePlayPause();
+                    return true;
+                }
+                if (keyData == (Keys.Control | Keys.Z))
+                {
+                    DoUndo();
+                    return true;
+                }
+                if (keyData == Keys.Delete && _waveform.HasSelection)
+                {
+                    DoCutMiddleSelection();
+                    return true;
+                }
+                if (keyData == Keys.Escape && _waveform.HasSelection)
+                {
+                    _waveform.ClearSelection();
+                    return true;
+                }
+                if (keyData == Keys.Left || keyData == Keys.Right)
+                {
+                    double step = 0.01 / Math.Max(1.0, _waveform.ZoomX);
+                    double next = _waveform.CursorRatio + (keyData == Keys.Right ? step : -step);
+                    _waveform.CursorRatio = next;
+                    _waveform.EnsureRatioVisible(_waveform.CursorRatio);
+                    if (_isPlaying) StartPlaybackFromCursor();
+                    return true;
+                }
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
         }
 
         private void TryLoadFile(string path)
         {
-            StopPlayback();
+            PausePlaybackInPlace();
             try
             {
                 _audio = EditableWavAudio.Load(path);
                 _lblFileName.Text = Path.GetFileName(path);
                 _toolTip.SetToolTip(_lblFileName, path);
-                _lblFileMeta.Text = string.Format("总时长 {0} · {1:0.#} kHz · {2}",
-                    FormatShortTime(_audio.DurationSeconds),
-                    _audio.SampleRate / 1000.0,
-                    _audio.Channels == 2 ? "立体声 WAV" : (_audio.Channels + " 声道 WAV"));
+                RefreshMetaHeader();
 
                 _trkVolume.Value = 100;
                 _waveform.Gain = 1.0f;
-                _waveform.SetAudio(_audio);
-                UpdateControlsEnabled(true);
-                UpdateTimeReadout();
+                _waveform.SetAudio(_audio, true);
                 OnVolumeSliderChanged();
-                _lblHint.Text = "拖动波形两侧蓝色手柄裁掉多余头尾，点「试听选区」实时检查效果";
+                UpdateZoomLabels();
+                UpdateReadoutAndButtons();
+                _lblHint.Text = "空格播放/暂停(游标留在原地) · 点波形放游标 · 按住拖选中间段可点「剪掉中间」";
             }
             catch (Exception ex)
             {
                 _audio = null;
-                UpdateControlsEnabled(false);
+                UpdateReadoutAndButtons();
                 _lblHint.Text = "载入失败：" + ex.Message;
             }
         }
 
-        private void UpdateControlsEnabled(bool enabled)
+        private void RefreshMetaHeader()
         {
-            _waveform.Enabled = enabled;
-            _btnPlay.Enabled = enabled;
-            _btnResetTrim.Enabled = enabled;
-            _trkVolume.Enabled = enabled;
-            _btnAutoVol.Enabled = enabled;
-            _btnResetVol.Enabled = enabled;
-            _btnOverwrite.Enabled = enabled;
-            _btnSaveAs.Enabled = enabled;
-            _btnPlay.Invalidate();
-            _btnResetTrim.Invalidate();
+            if (_audio == null) return;
+            _lblFileMeta.Text = string.Format("当前时长 {0} · {1:0.#} kHz · {2}  |  滚轮横向缩放 · Ctrl+滚轮纵向缩放",
+                FormatTimePrecise(_audio.DurationSeconds),
+                _audio.SampleRate / 1000.0,
+                _audio.Channels == 2 ? "立体声 WAV" : (_audio.Channels + " 声道 WAV"));
+        }
+
+        private void UpdateZoomLabels()
+        {
+            _lblZoomXVal.Text = FormatZoom(_waveform.ZoomX);
+            _lblZoomYVal.Text = FormatZoom(_waveform.ZoomY);
+            _btnZoomXOut.Enabled = (_audio != null && _waveform.ZoomX > 1.01);
+            _btnZoomXIn.Enabled = (_audio != null && _waveform.ZoomX < 63.9);
+            _btnZoomYOut.Enabled = (_audio != null && _waveform.ZoomY > 1.01);
+            _btnZoomYIn.Enabled = (_audio != null && _waveform.ZoomY < 15.9);
+            _btnResetZoom.Enabled = (_audio != null && (_waveform.ZoomX > 1.01 || _waveform.ZoomY > 1.01));
+            _btnZoomXOut.Invalidate();
+            _btnZoomXIn.Invalidate();
+            _btnZoomYOut.Invalidate();
+            _btnZoomYIn.Invalidate();
+            _btnResetZoom.Invalidate();
+        }
+
+        private void UpdateReadoutAndButtons()
+        {
+            bool hasAudio = (_audio != null && _audio.TotalFrames > 0);
+            int curFrame = CursorFrame();
+
+            if (hasAudio)
+            {
+                double curSec = _waveform.CursorRatio * _audio.DurationSeconds;
+                if (_waveform.HasSelection)
+                {
+                    double sSec = _waveform.SelectionStart * _audio.DurationSeconds;
+                    double eSec = _waveform.SelectionEnd * _audio.DurationSeconds;
+                    _lblCursorReadout.Text = string.Format("游标 {0} · 选区 {1}~{2} ({3})",
+                        FormatTimePrecise(curSec), FormatTimePrecise(sSec), FormatTimePrecise(eSec), FormatTimePrecise(eSec - sSec));
+                }
+                else
+                {
+                    _lblCursorReadout.Text = "游标 " + FormatTimePrecise(curSec);
+                }
+                _lblCursorReadout.Location = new Point(
+                    _waveform.Right - _lblCursorReadout.PreferredWidth,
+                    _btnResetZoom.Top + (_btnResetZoom.Height - _lblCursorReadout.PreferredHeight) / 2);
+            }
+            else
+            {
+                _lblCursorReadout.Text = "游标 00:00.00";
+            }
+
+            _waveform.Enabled = hasAudio;
+            _btnPlayPause.Enabled = hasAudio;
+            _btnDelLeft.Enabled = hasAudio && curFrame > 0 && curFrame < _audio.TotalFrames;
+            _btnDelRight.Enabled = hasAudio && curFrame > 0 && curFrame < _audio.TotalFrames;
+            _btnMarkStart.Enabled = hasAudio;
+            _btnMarkEnd.Enabled = hasAudio;
+            _btnCutMid.Enabled = hasAudio && _waveform.HasSelection;
+            _btnSplitTwo.Enabled = hasAudio && curFrame > 0 && curFrame < _audio.TotalFrames;
+            _btnUndo.Enabled = hasAudio && _audio.CanUndo;
+
+            _trkVolume.Enabled = hasAudio;
+            _btnAutoVol.Enabled = hasAudio;
+            _btnResetVol.Enabled = hasAudio;
+            _btnOverwrite.Enabled = hasAudio;
+            _btnSaveAs.Enabled = hasAudio;
+
+            _btnPlayPause.Invalidate();
+            _btnDelLeft.Invalidate();
+            _btnDelRight.Invalidate();
+            _btnMarkStart.Invalidate();
+            _btnMarkEnd.Invalidate();
+            _btnCutMid.Invalidate();
+            _btnSplitTwo.Invalidate();
+            _btnUndo.Invalidate();
             _btnAutoVol.Invalidate();
             _btnResetVol.Invalidate();
             _btnOverwrite.Invalidate();
             _btnSaveAs.Invalidate();
+        }
+
+        private int CursorFrame()
+        {
+            if (_audio == null) return 0;
+            return (int)Math.Round(_waveform.CursorRatio * _audio.TotalFrames);
+        }
+
+        private float CurrentGain()
+        {
+            return _trkVolume.Value / 100.0f;
+        }
+
+        private void TogglePlayPause()
+        {
+            if (_audio == null) return;
+            if (_isPlaying)
+            {
+                PausePlaybackInPlace();
+            }
+            else
+            {
+                StartPlaybackFromCursor();
+            }
+        }
+
+        private void StartPlaybackFromCursor()
+        {
+            if (_audio == null || _audio.TotalFrames <= 0) return;
+
+            _playTimer.Stop();
+            _player.Stop();
+
+            int startF = CursorFrame();
+            int endF = _audio.TotalFrames;
+
+            // 若有选区且游标在选区内部，播到选区末尾停；如果已在末尾附近则从起点播
+            if (_waveform.HasSelection)
+            {
+                int selS = (int)Math.Round(_waveform.SelectionStart * _audio.TotalFrames);
+                int selE = (int)Math.Round(_waveform.SelectionEnd * _audio.TotalFrames);
+                if (startF >= selS && startF < selE - 10)
+                {
+                    endF = selE;
+                }
+                else if (startF >= selE - 10 && startF <= selE + 10)
+                {
+                    startF = selS;
+                    endF = selE;
+                    _waveform.CursorRatio = _waveform.SelectionStart;
+                }
+            }
+            else if (startF >= _audio.TotalFrames - 10)
+            {
+                startF = 0;
+                _waveform.CursorRatio = 0.0;
+            }
+
+            if (endF <= startF) return;
+
+            try
+            {
+                byte[] pcm = _audio.RenderSliceToPcmBytes(startF, endF, CurrentGain());
+                _player.Play(pcm, _audio.SampleRate, _audio.Channels, startF);
+                _isPlaying = true;
+                _btnPlayPause.Text = "⏸ 暂停";
+                _btnPlayPause.Invalidate();
+                _playTimer.Start();
+            }
+            catch (Exception ex)
+            {
+                _isPlaying = false;
+                _lblHint.Text = ex.Message;
+            }
+        }
+
+        /// <summary>
+        /// 暂停播放并把游标稳稳留在当前播放到的那一帧原地！
+        /// </summary>
+        private void PausePlaybackInPlace()
+        {
+            if (_playTimer != null) _playTimer.Stop();
+            if (_isPlaying && _audio != null && _audio.TotalFrames > 0)
+            {
+                int stoppedFrame = _player.CurrentAbsoluteFrame;
+                double stoppedRatio = (double)stoppedFrame / _audio.TotalFrames;
+                _player.Stop();
+                _isPlaying = false;
+                _waveform.CursorRatio = stoppedRatio;
+            }
+            else
+            {
+                _player.Stop();
+                _isPlaying = false;
+            }
+            if (_btnPlayPause != null)
+            {
+                _btnPlayPause.Text = "▶ 播放";
+                _btnPlayPause.Invalidate();
+            }
+            UpdateReadoutAndButtons();
+        }
+
+        private void OnPlayTimerTick(object sender, EventArgs e)
+        {
+            if (_audio == null || !_isPlaying)
+            {
+                PausePlaybackInPlace();
+                return;
+            }
+
+            int curF = _player.CurrentAbsoluteFrame;
+            double ratio = (double)curF / Math.Max(1, _audio.TotalFrames);
+            _waveform.CursorRatio = ratio;
+            _waveform.EnsureRatioVisible(ratio);
+
+            if (!_player.IsPlaying)
+            {
+                // 播完自然停止，游标停在末尾
+                _playTimer.Stop();
+                _player.Stop();
+                _isPlaying = false;
+                _btnPlayPause.Text = "▶ 播放";
+                _btnPlayPause.Invalidate();
+                UpdateReadoutAndButtons();
+            }
+        }
+
+        private void DoDeleteLeft()
+        {
+            if (_audio == null) return;
+            PausePlaybackInPlace();
+            int cutF = CursorFrame();
+            double cutSec = (double)cutF / _audio.SampleRate;
+            if (_audio.DeleteLeft(cutF))
+            {
+                _waveform.SetAudio(_audio, false);
+                _waveform.CursorRatio = 0.0;
+                RefreshMetaHeader();
+                UpdateReadoutAndButtons();
+                _lblHint.Text = string.Format("已删掉游标左侧 {0}（可按 Ctrl+Z 撤销）", FormatTimePrecise(cutSec));
+            }
+        }
+
+        private void DoDeleteRight()
+        {
+            if (_audio == null) return;
+            PausePlaybackInPlace();
+            int cutF = CursorFrame();
+            double removedSec = (double)(_audio.TotalFrames - cutF) / _audio.SampleRate;
+            if (_audio.DeleteRight(cutF))
+            {
+                _waveform.SetAudio(_audio, false);
+                _waveform.CursorRatio = 1.0;
+                RefreshMetaHeader();
+                UpdateReadoutAndButtons();
+                _lblHint.Text = string.Format("已删掉游标右侧 {0}（可按 Ctrl+Z 撤销）", FormatTimePrecise(removedSec));
+            }
+        }
+
+        private void DoCutMiddleSelection()
+        {
+            if (_audio == null || !_waveform.HasSelection) return;
+            PausePlaybackInPlace();
+
+            int totalBefore = _audio.TotalFrames;
+            int sFrame = (int)Math.Round(_waveform.SelectionStart * totalBefore);
+            int eFrame = (int)Math.Round(_waveform.SelectionEnd * totalBefore);
+            double cutSec = (double)(eFrame - sFrame) / _audio.SampleRate;
+
+            if (_audio.DeleteMiddleRange(sFrame, eFrame))
+            {
+                double newCursorRatio = (double)sFrame / Math.Max(1, _audio.TotalFrames);
+                _waveform.SetAudio(_audio, false);
+                _waveform.CursorRatio = newCursorRatio;
+                _waveform.EnsureRatioVisible(newCursorRatio);
+                RefreshMetaHeader();
+                UpdateReadoutAndButtons();
+                _lblHint.Text = string.Format("已从中间剪掉 {0} 并无缝拼接（可按 Ctrl+Z 撤销）", FormatTimePrecise(cutSec));
+            }
+        }
+
+        private void DoSplitAtCursor()
+        {
+            if (_audio == null) return;
+            PausePlaybackInPlace();
+            int cutF = CursorFrame();
+            if (cutF <= 0 || cutF >= _audio.TotalFrames) return;
+
+            string dir = Path.GetDirectoryName(_audio.FilePath);
+            string baseName = Path.GetFileNameWithoutExtension(_audio.FilePath);
+            string part1 = Path.Combine(dir, baseName + "_第1段.wav");
+            string part2 = Path.Combine(dir, baseName + "_第2段.wav");
+
+            // 避免覆盖已有同名分段
+            int idx = 1;
+            while (File.Exists(part1) || File.Exists(part2))
+            {
+                idx++;
+                part1 = Path.Combine(dir, baseName + "_切分" + idx + "_第1段.wav");
+                part2 = Path.Combine(dir, baseName + "_切分" + idx + "_第2段.wav");
+            }
+
+            try
+            {
+                float gain = CurrentGain();
+                _audio.ExportSlice(part1, 0, cutF, gain);
+                _audio.ExportSlice(part2, cutF, _audio.TotalFrames, gain);
+                LastSavedPath = part1;
+                _lblHint.Text = string.Format("已从游标切分为两段：{0} 与 {1}",
+                    Path.GetFileName(part1), Path.GetFileName(part2));
+                MessageBox.Show(
+                    this,
+                    "已按游标位置切分成两个文件：\n\n1. " + Path.GetFileName(part1) + "\n2. " + Path.GetFileName(part2) + "\n\n保存目录：" + dir,
+                    "切分完成",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "切分保存失败：" + ex.Message, "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private void DoUndo()
+        {
+            if (_audio == null || !_audio.CanUndo) return;
+            PausePlaybackInPlace();
+            if (_audio.Undo())
+            {
+                _waveform.SetAudio(_audio, false);
+                RefreshMetaHeader();
+                UpdateReadoutAndButtons();
+                _lblHint.Text = "已撤销上一步操作";
+            }
+        }
+
+        private void OnVolumeSliderChanged()
+        {
+            int pct = _trkVolume.Value;
+            float gain = pct / 100.0f;
+            _waveform.Gain = gain;
+
+            string dbText = (pct == 0)
+                ? "-∞ dB"
+                : string.Format("{0:+0.0;-0.0;0.0} dB", 20.0 * Math.Log10(gain));
+            _lblVolValue.Text = string.Format("{0}% ({1})", pct, dbText);
+
+            if (_isPlaying)
+            {
+                // 调音量时立即按新音量原地续播，实时听效果
+                PausePlaybackInPlace();
+                StartPlaybackFromCursor();
+            }
+        }
+
+        private void AutoNormalizeVolume()
+        {
+            if (_audio == null) return;
+            int sF = _waveform.HasSelection ? (int)Math.Round(_waveform.SelectionStart * _audio.TotalFrames) : 0;
+            int eF = _waveform.HasSelection ? (int)Math.Round(_waveform.SelectionEnd * _audio.TotalFrames) : _audio.TotalFrames;
+            float peak = _audio.ComputeRangePeak(sF, eF);
+            if (peak < 0.0005f)
+            {
+                _lblHint.Text = "几乎没有声音，无法自动平衡音量";
+                return;
+            }
+            int targetPct = (int)Math.Round((0.89f / peak) * 100f);
+            targetPct = Math.Max(10, Math.Min(300, targetPct));
+            _trkVolume.Value = targetPct;
+            _lblHint.Text = string.Format("已自动将音量调整到 {0}%（合适响度，不破音）", targetPct);
         }
 
         private void PickAnotherFile()
@@ -1204,134 +2310,10 @@ namespace SystemAudioRecorder
             }
         }
 
-        private int SelectedStartFrame()
-        {
-            if (_audio == null) return 0;
-            return (int)Math.Round(_waveform.StartRatio * _audio.TotalFrames);
-        }
-
-        private int SelectedEndFrame()
-        {
-            if (_audio == null) return 0;
-            return Math.Max(SelectedStartFrame() + 1, (int)Math.Round(_waveform.EndRatio * _audio.TotalFrames));
-        }
-
-        private float CurrentGain()
-        {
-            return _trkVolume.Value / 100.0f;
-        }
-
-        private void UpdateTimeReadout()
-        {
-            if (_audio == null) return;
-            double total = _audio.DurationSeconds;
-            double tStart = _waveform.StartRatio * total;
-            double tEnd = _waveform.EndRatio * total;
-            double tKeep = Math.Max(0.0, tEnd - tStart);
-
-            _lblStartTime.Text = "开始 " + FormatShortTime(tStart);
-            _lblKeepDuration.Text = "保留 " + FormatShortTime(tKeep);
-            _lblEndTime.Text = "结束 " + FormatShortTime(tEnd);
-            RepositionTimeLabels();
-        }
-
-        private void OnVolumeSliderChanged()
-        {
-            int pct = _trkVolume.Value;
-            float gain = pct / 100.0f;
-            _waveform.Gain = gain;
-
-            string dbText = (pct == 0)
-                ? "-∞ dB"
-                : string.Format("{0:+0.0;-0.0;0.0} dB", 20.0 * Math.Log10(gain));
-            _lblVolValue.Text = string.Format("{0}% ({1})", pct, dbText);
-
-            if (_player.IsPlaying)
-            {
-                StopPlayback();
-            }
-        }
-
-        private void AutoNormalizeVolume()
-        {
-            if (_audio == null) return;
-            float peak = _audio.ComputeRangePeak(SelectedStartFrame(), SelectedEndFrame());
-            if (peak < 0.0005f)
-            {
-                _lblHint.Text = "选区内几乎没有声音，无法自动平衡音量";
-                return;
-            }
-            // 目标峰值 0.89（约 -1 dB），既响亮又留足余量不破音
-            int targetPct = (int)Math.Round((0.89f / peak) * 100f);
-            targetPct = Math.Max(10, Math.Min(300, targetPct));
-            _trkVolume.Value = targetPct;
-            _lblHint.Text = string.Format("已自动将选区音量调整到 {0}%（合适响度，不破音）", targetPct);
-        }
-
-        private void TogglePlayback()
-        {
-            if (_player.IsPlaying)
-            {
-                StopPlayback();
-            }
-            else
-            {
-                StartPlaybackFromRatio(_waveform.StartRatio);
-            }
-        }
-
-        private void StartPlaybackFromRatio(double startRatio)
-        {
-            if (_audio == null) return;
-            StopPlayback();
-
-            int sFrame = (int)Math.Round(Math.Max(_waveform.StartRatio, Math.Min(_waveform.EndRatio, startRatio)) * _audio.TotalFrames);
-            int eFrame = SelectedEndFrame();
-            if (eFrame <= sFrame) sFrame = SelectedStartFrame();
-            if (eFrame <= sFrame) return;
-
-            try
-            {
-                byte[] pcm = _audio.RenderSliceToPcmBytes(sFrame, eFrame, CurrentGain());
-                _player.Play(pcm, _audio.SampleRate, _audio.Channels, sFrame);
-                _waveform.PlayheadRatio = (double)sFrame / Math.Max(1, _audio.TotalFrames);
-                _btnPlay.Text = "■ 停止试听";
-                _btnPlay.Invalidate();
-                _playTimer.Start();
-            }
-            catch (Exception ex)
-            {
-                _lblHint.Text = ex.Message;
-            }
-        }
-
-        private void StopPlayback()
-        {
-            if (_playTimer != null) _playTimer.Stop();
-            _player.Stop();
-            if (_waveform != null) _waveform.PlayheadRatio = -1.0;
-            if (_btnPlay != null)
-            {
-                _btnPlay.Text = "▶ 试听选区";
-                _btnPlay.Invalidate();
-            }
-        }
-
-        private void OnPlayTimerTick(object sender, EventArgs e)
-        {
-            if (_audio == null || !_player.IsPlaying)
-            {
-                StopPlayback();
-                return;
-            }
-            double ratio = (double)_player.CurrentAbsoluteFrame / Math.Max(1, _audio.TotalFrames);
-            _waveform.PlayheadRatio = ratio;
-        }
-
         private void SaveAsNewFile()
         {
             if (_audio == null) return;
-            StopPlayback();
+            PausePlaybackInPlace();
 
             string dir = Path.GetDirectoryName(_audio.FilePath);
             string baseName = Path.GetFileNameWithoutExtension(_audio.FilePath);
@@ -1347,9 +2329,8 @@ namespace SystemAudioRecorder
 
                 try
                 {
-                    _audio.ExportSlice(sfd.FileName, SelectedStartFrame(), SelectedEndFrame(), CurrentGain());
+                    _audio.ExportSlice(sfd.FileName, 0, _audio.TotalFrames, CurrentGain());
                     LastSavedPath = sfd.FileName;
-                    _lblHint.Text = "已保存：" + Path.GetFileName(sfd.FileName);
                     TryLoadFile(sfd.FileName);
                     _lblHint.Text = "已另存为 " + Path.GetFileName(sfd.FileName) + "（已切换为新文件）";
                 }
@@ -1363,7 +2344,7 @@ namespace SystemAudioRecorder
         private void SaveOverwrite()
         {
             if (_audio == null) return;
-            StopPlayback();
+            PausePlaybackInPlace();
 
             DialogResult confirm = MessageBox.Show(
                 this,
@@ -1376,7 +2357,7 @@ namespace SystemAudioRecorder
             try
             {
                 string path = _audio.FilePath;
-                _audio.ExportSlice(path, SelectedStartFrame(), SelectedEndFrame(), CurrentGain());
+                _audio.ExportSlice(path, 0, _audio.TotalFrames, CurrentGain());
                 LastSavedPath = path;
                 TryLoadFile(path);
                 _lblHint.Text = "已覆盖保存原文件：" + Path.GetFileName(path);
@@ -1389,16 +2370,20 @@ namespace SystemAudioRecorder
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            StopPlayback();
+            PausePlaybackInPlace();
             _player.Dispose();
             base.OnFormClosing(e);
         }
 
-        public void SavePreviewScreenshot(string pngPath, double startRatio, double endRatio, int volumePercent)
+        public void SavePreviewScreenshot(string pngPath, double selStart, double selEnd, int volumePercent)
         {
-            _waveform.StartRatio = startRatio;
-            _waveform.EndRatio = endRatio;
+            _waveform.SetZoomX(2.0, 0.35);
+            _waveform.SetZoomY(2.0);
+            _waveform.SetSelection(selStart, selEnd);
+            _waveform.CursorRatio = 0.38;
             _trkVolume.Value = volumePercent;
+            UpdateZoomLabels();
+            UpdateReadoutAndButtons();
             Show();
             Refresh();
             Application.DoEvents();
@@ -1409,15 +2394,18 @@ namespace SystemAudioRecorder
             }
         }
 
-        private static string FormatShortTime(double seconds)
+        private static string FormatZoom(double z)
+        {
+            if (Math.Abs(z - Math.Round(z)) < 0.05) return ((int)Math.Round(z)) + "x";
+            return z.ToString("0.0") + "x";
+        }
+
+        private static string FormatTimePrecise(double seconds)
         {
             if (seconds < 0) seconds = 0;
-            int totalTenths = (int)Math.Round(seconds * 10.0);
-            int tenths = totalTenths % 10;
-            int totalSec = totalTenths / 10;
-            int mins = totalSec / 60;
-            int secs = totalSec % 60;
-            return string.Format("{0:00}:{1:00}.{2}", mins, secs, tenths);
+            int mins = (int)(seconds / 60.0);
+            double rem = seconds - mins * 60.0;
+            return string.Format("{0:00}:{1:00.00}", mins, rem);
         }
     }
 

@@ -2145,12 +2145,12 @@ namespace SystemAudioRecorder
             string srcWav = Path.Combine(outDir, "edit_src.wav");
             string dstWav = Path.Combine(outDir, "edit_dst.wav");
 
-            // 1. 生成 2.0 秒、48kHz 双声道 16-bit 合成测试波形（峰值 0.25，不播放不出声）
+            // 1. 生成 4.0 秒、48kHz 双声道 16-bit 合成测试波形（峰值 0.25，不播放不出声）
             int sr = 48000;
-            int totalFrames = sr * 2;
+            int totalFrames = sr * 4;
             using (WavStreamWriter w = new WavStreamWriter(srcWav, sr, 2))
             {
-                float[] chunk = new float[sr * 2]; // 0.5s stereo float
+                float[] chunk = new float[sr * 2];
                 int frameCursor = 0;
                 while (frameCursor < totalFrames)
                 {
@@ -2158,8 +2158,7 @@ namespace SystemAudioRecorder
                     for (int f = 0; f < frames; f++)
                     {
                         double t = (frameCursor + f) / (double)sr;
-                        // 随时间平滑起伏的波形，截图和验证都直观
-                        float env = 0.25f * (float)(0.4 + 0.6 * Math.Abs(Math.Sin(Math.PI * t * 1.5)));
+                        float env = 0.25f * (float)(0.35 + 0.65 * Math.Abs(Math.Sin(Math.PI * t * 1.25)));
                         float s = env * (float)Math.Sin(2.0 * Math.PI * 440.0 * t);
                         chunk[f * 2] = s;
                         chunk[f * 2 + 1] = s;
@@ -2169,29 +2168,57 @@ namespace SystemAudioRecorder
                 }
             }
 
-            // 2. 用编辑器核心加载、裁剪 [0.5s, 1.5s]、音量调到 200% 并导出
+            // 2. 全面测试：删左边 -> 删右边 -> 剪掉中间 -> 撤销 -> 局部包络 -> 200%音量导出
             EditableWavAudio loaded = EditableWavAudio.Load(srcWav);
-            int startF = (int)(loaded.TotalFrames * 0.25); // 0.5s
-            int endF = (int)(loaded.TotalFrames * 0.75);   // 1.5s
-            float origRangePeak = loaded.ComputeRangePeak(startF, endF);
-            loaded.ExportSlice(dstWav, startF, endF, 2.0f);
+            double d0 = loaded.DurationSeconds; // 4.0s
 
-            // 3. 重新读取导出结果核验时长与增益倍数
+            bool okLeft = loaded.DeleteLeft(sr / 2); // 删左侧 0.5s -> 3.5s
+            double dAfterLeft = loaded.DurationSeconds;
+
+            bool okRight = loaded.DeleteRight(sr * 3); // 保留前 3.0s -> 3.0s
+            double dAfterRight = loaded.DurationSeconds;
+
+            bool okMid = loaded.DeleteMiddleRange(sr * 1, sr * 2); // 从中间剪掉 1.0s -> 2.0s
+            double dAfterMid = loaded.DurationSeconds;
+
+            bool okUndo = loaded.Undo(); // 撤销 -> 恢复 3.0s
+            double dAfterUndo = loaded.DurationSeconds;
+
+            // 再剪一次中间导出并测 200% 音量
+            loaded.DeleteMiddleRange(sr * 1, sr * 2); // 2.0s
+            float[] zoomEnv = loaded.ComputeVisibleEnvelope(sr / 2, sr, 80);
+            float envMax = 0f;
+            for (int i = 0; i < zoomEnv.Length; i++) if (zoomEnv[i] > envMax) envMax = zoomEnv[i];
+
+            float origPeak = loaded.GlobalPeak;
+            loaded.ExportSlice(dstWav, 0, loaded.TotalFrames, 2.0f);
+
             EditableWavAudio edited = EditableWavAudio.Load(dstWav);
-            double durOkDiff = Math.Abs(edited.DurationSeconds - 1.0);
-            float ratio = (origRangePeak > 0.001f) ? (edited.GlobalPeak / origRangePeak) : 0f;
-            bool ok = (durOkDiff < 0.005) && (Math.Abs(ratio - 2.0f) < 0.05f) && (edited.SampleRate == 48000) && (edited.Channels == 2);
+            float ratio = (origPeak > 0.001f) ? (edited.GlobalPeak / origPeak) : 0f;
+
+            bool passed = okLeft && okRight && okMid && okUndo
+                && Math.Abs(d0 - 4.0) < 0.005
+                && Math.Abs(dAfterLeft - 3.5) < 0.005
+                && Math.Abs(dAfterRight - 3.0) < 0.005
+                && Math.Abs(dAfterMid - 2.0) < 0.005
+                && Math.Abs(dAfterUndo - 3.0) < 0.005
+                && Math.Abs(edited.DurationSeconds - 2.0) < 0.005
+                && envMax > 0.1f
+                && Math.Abs(ratio - 2.0f) < 0.05f;
 
             string json = "{\n"
-                + "  \"srcDuration\": " + loaded.DurationSeconds.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + ",\n"
-                + "  \"editedDuration\": " + edited.DurationSeconds.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + ",\n"
-                + "  \"origRangePeak\": " + origRangePeak.ToString("0.####", System.Globalization.CultureInfo.InvariantCulture) + ",\n"
-                + "  \"editedPeak\": " + edited.GlobalPeak.ToString("0.####", System.Globalization.CultureInfo.InvariantCulture) + ",\n"
+                + "  \"srcDuration\": " + d0.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + ",\n"
+                + "  \"afterDeleteLeft\": " + dAfterLeft.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + ",\n"
+                + "  \"afterDeleteRight\": " + dAfterRight.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + ",\n"
+                + "  \"afterCutMiddle\": " + dAfterMid.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + ",\n"
+                + "  \"afterUndo\": " + dAfterUndo.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + ",\n"
+                + "  \"exportedDuration\": " + edited.DurationSeconds.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + ",\n"
+                + "  \"zoomEnvPeak\": " + envMax.ToString("0.####", System.Globalization.CultureInfo.InvariantCulture) + ",\n"
                 + "  \"gainRatio\": " + ratio.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + ",\n"
-                + "  \"passed\": " + (ok ? "true" : "false") + "\n"
+                + "  \"passed\": " + (passed ? "true" : "false") + "\n"
                 + "}\n";
             File.WriteAllText(Path.Combine(outDir, "edit_selftest.json"), json, Encoding.UTF8);
-            return ok ? 0 : 1;
+            return passed ? 0 : 1;
         }
     }
 
