@@ -9,6 +9,9 @@
 !/build.ps1
 !/AppIcon.ico
 !/AppIcon.png
+!/docs/
+!/docs/screenshot-main.png
+!/docs/screenshot-editor.png
 !/tools/
 !/tools/IconGen.cs
 
@@ -20,4 +23,6 @@
 *.json
 *.png
 !/AppIcon.png
+!/docs/screenshot-main.png
+!/docs/screenshot-editor.png
 release/
